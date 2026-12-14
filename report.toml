@@ -1,0 +1,146 @@
+# Spreadsheet settings for repo_audit.py.
+#
+# Every value below is the built-in default: change what you need, delete what
+# you don't. A key left out falls back to its default; an unknown key is an error.
+# Colors are 6-digit hex RGB values without '#'.
+
+[sheets]
+audit = "Audit"          # one row per repository
+details = "Details"      # one row per repository and checklist item
+
+# ---------------------------------------------------------------------------
+# Audit sheet
+# ---------------------------------------------------------------------------
+[audit]
+# Visible columns, left to right. A column left out of this list is still
+# written, but hidden, so the data in it is never lost.
+# "group" and "repository" are required: they identify each row between runs.
+columns = [
+  "group", "repository", "branch", "commit", "checked_at", "status",
+  "missing", "present", "reviewed", "fixed", "fix_applied", "fixed_by",
+  "fixed_at", "notes",
+]
+
+[audit.headers]
+group = "Group"
+repository = "Repository"
+branch = "Branch"
+commit = "Commit"
+checked_at = "Checked at"
+status = "Status"
+missing = "Missing items"
+present = "Present items"
+reviewed = "Reviewed"
+fixed = "Fixed"
+fix_applied = "Fix applied"
+fixed_by = "Fixed by"
+fixed_at = "Fixed at"
+notes = "Notes"
+
+[audit.widths]
+group = 18
+repository = 30
+branch = 10
+commit = 14
+checked_at = 18
+status = 24
+missing = 40
+present = 40
+reviewed = 11
+fixed = 9
+fix_applied = 40
+fixed_by = 18
+fixed_at = 18
+notes = 40
+
+# ---------------------------------------------------------------------------
+# Status column
+# ---------------------------------------------------------------------------
+# {branch} is replaced with the branch being audited (--branch, default main).
+[status.labels]
+ok = "OK"                                  # every checklist item is present
+pending = "Pending"                        # at least one item is missing
+no_branch = "Repo has no {branch} branch"
+empty_branch = "{branch} branch is empty"  # no commits, or no files on the branch
+error = "Error"                          # clone or git failed; see Notes
+
+[status.colors]
+ok = "C6EFCE"
+pending = "FFEB9C"
+no_branch = "F8CBAD"
+empty_branch = "F8CBAD"
+error = "FFC7CE"
+
+# ---------------------------------------------------------------------------
+# Manual columns: filled in by hand and kept on every new run
+# ---------------------------------------------------------------------------
+[manual.defaults]
+reviewed = "No"
+fixed = "No"
+fix_applied = "N/A"
+fixed_by = "N/A"
+fixed_at = "N/A"
+
+# Drop-down options for each manual column. An empty list means free text.
+# Options cannot contain commas or double quotes.
+[manual.dropdowns]
+reviewed = ["Yes", "No"]
+fixed = ["Yes", "No"]
+fix_applied = []
+fixed_by = []
+fixed_at = []
+
+# ---------------------------------------------------------------------------
+# Details sheet
+# ---------------------------------------------------------------------------
+[details]
+# Columns, left to right. Columns left out are not written.
+columns = ["group", "repository", "item", "kind", "result"]
+
+[details.headers]
+group = "Group"
+repository = "Repository"
+item = "Item"
+kind = "Type"
+result = "Result"
+
+[details.widths]
+group = 18
+repository = 30
+item = 45
+kind = 10
+result = 12
+
+# How each kind of checklist entry is shown.
+[details.kinds]
+file = "file"        # plain path
+dir = "folder"       # path ending in '/'
+glob = "pattern"     # path with *, ? or [
+
+[details.results]
+present = "Present"
+missing = "Missing"
+
+[details.colors]
+present = "C6EFCE"
+missing = "FFC7CE"
+
+# ---------------------------------------------------------------------------
+# Look and feel
+# ---------------------------------------------------------------------------
+[style]
+header_fill = "1F4E78"
+header_font_color = "FFFFFF"
+header_bold = true
+freeze_header = true
+autofilter = true
+wrap_text = true
+date_format = "yyyy-mm-dd hh:mm"   # Excel number format for "Checked at"
+item_separator = "\n"              # between items in Missing / Present
+
+# ---------------------------------------------------------------------------
+# Texts written by the script
+# ---------------------------------------------------------------------------
+[messages]
+removed = "Not found in the group on the last run"   # Notes of a repository that is gone
+not_applicable = "N/A"                               # empty Branch, Commit and item cells

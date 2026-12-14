@@ -1,0 +1,13 @@
+# One path per line, relative to the repository root. Lines starting with # are ignored.
+#
+#   README.md                 file
+#   docs/                     folder (ends with /)
+#   .github/workflows/*.yml   pattern: * and ? stay inside one folder, ** crosses folders
+#
+# Only these paths are checked out and checked. Nothing else in the repository is read.
+
+README.md
+LICENSE
+.gitignore
+.github/workflows/
+**/Dockerfile
