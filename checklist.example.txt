@@ -3,11 +3,20 @@
 #   README.md                 file
 #   docs/                     folder (ends with /)
 #   .github/workflows/*.yml   pattern: * and ? stay inside one folder, ** crosses folders
+#   !old-config.yml           forbidden: the repository must NOT have it
+#
+# A repository is OK when every required item is present and no forbidden item
+# is found; otherwise it is Pending.
 #
 # Only these paths are checked out and checked. Nothing else in the repository is read.
 
+# Required
 README.md
 LICENSE
 .gitignore
 .github/workflows/
 **/Dockerfile
+
+# Forbidden
+!.env
+!**/*.bak

@@ -23,12 +23,15 @@ This is the better way, or at least its first draft: write the list of files onc
 
 ## In a nutshell
 
-Checks every repository of a GitHub organization or user for a list of required files and folders on one branch (`main` unless you pick another), and writes the result to an Excel workbook with columns for tracking review and fixes.
+Checks every repository of a GitHub organization or user against a checklist, on one branch (`main` unless you pick another), and writes the result to an Excel workbook with columns for tracking review and fixes.
 
-- Clones each repository into a directory you choose, checking out **only** the paths in your checklist.
+- **Required** items must exist; **forbidden** items (lines starting with `!`) must not. A repository is *OK* when all required items are present and no forbidden one is found; otherwise it is *Pending*.
+- Clones each repository into a folder you choose, checking out **only** the paths in your checklist. Run again on the same folder and it fetches the latest commit instead of cloning again.
 - Checks existence only. File contents are never read.
-- Keeps what you typed in the review columns when you run it again.
-- Every sheet name, column, label, color and default value is set in [`report.toml`](report.toml).
+- Drop-downs in the workbook (Status, Reviewed, Fixed, Fix applied) and a date-only Fixed at column, so nobody has to type.
+- Keeps what you filled in when you run it again.
+- Colored output with a live progress bar and a summary table, and a full log file of every run.
+- Every sheet name, column, label, color, drop-down and default value is set in [`report.toml`](report.toml).
 
 ## Requirements
 
@@ -48,7 +51,7 @@ gh auth login --hostname <host>    # any other GitHub host
 
 ## Quick start
 
-1. Copy `checklist.example.txt` to `checklist.txt` and list the paths you require.
+1. Copy `checklist.example.txt` to `checklist.txt` and list the paths you require (and, with `!`, the ones you forbid).
 2. Run:
 
    ```sh
@@ -57,29 +60,33 @@ gh auth login --hostname <host>    # any other GitHub host
 
    This checks `main`. To check another branch, add `--branch <name>`, e.g. `--branch develop`.
 
-3. Open `audit.xlsx`.
+3. Open `audit.xlsx`. The log of the run is next to it, in `audit-<date>-<time>.log`.
 
 ## Options
 
 | Option | Required | Default | Description |
 |---|---|---|---|
 | `--org` | yes | | Organization or user whose repositories are audited. Written to the **Group** column. |
-| `--checklist` | yes | | File listing the required paths. See [Checklist](#checklist). |
-| `--dest` | yes | | Directory to clone into. Created if missing; must be empty if it exists. Each repository goes to `<dest>/<repo>`. |
+| `--checklist` | yes | | File listing the required and forbidden paths. See [Checklist](#checklist). |
+| `--dest` | yes | | Folder for the clones, one per repository in `<dest>/<repo>`. An empty or new folder starts from fresh clones; the `--dest` of an earlier run is reused. See [Reusing clones](#reusing-clones). |
 | `--branch` | no | `main` | Branch to check in every repository. |
 | `--base-url` | no | `https://github.com` | Base URL of the GitHub host, e.g. `https://<host>`. |
 | `--output` | no | `audit.xlsx` | Workbook to create or update. |
+| `--overwrite` | no | off | Replace `--output` with a brand-new workbook: nothing from the old one is kept, manual columns included, and no `.bak` is made. See [Running again](#running-again). |
 | `--report-config` | no | `report.toml` next to the script | Spreadsheet settings. See [Spreadsheet settings](#spreadsheet-settings). |
 | `--repos-file` | no | all of `--org` | Audit only the repositories listed in this file. See [Choosing repositories](#choosing-repositories). |
 | `--include-archived` | no | off | Also audit archived repositories. Repositories in `--repos-file` are always audited. |
 | `--jobs` | no | `4` | Repositories processed in parallel. |
-| `--verbose`, `-v` | no | off | Print every step and git/gh command, per repository. See [Watching it work](#watching-it-work). |
+| `--verbose`, `-v` | no | off | Also print every step and git/gh command of each repository. The log file always has them. |
+| `--color` | no | `auto` | `auto`, `always` or `never`: colors and the live progress bar. `auto` turns them on in a terminal (including Git Bash) and off when the output is redirected or `NO_COLOR` is set. |
+| `--log-file` | no | next to `--output` | Where to save the run log. By default `<output name>-<date>-<time>.log` beside the workbook. |
+| `--no-log-file` | no | off | Do not save a log file. |
 
 Run `python repo_audit.py --help` for the same list.
 
 ## Full command examples
 
-The same run with every option, in each shell. Only `--org`, `--checklist` and `--dest` are required; drop the rest to use their defaults. Use a new `--dest` on every run.
+The same run with every option, in each shell. Only `--org`, `--checklist` and `--dest` are required; drop the rest to use their defaults. Use an empty `--dest`, or the `--dest` of an earlier run to reuse its clones (see [Reusing clones](#reusing-clones)).
 
 ### One line (any shell)
 
@@ -144,9 +151,9 @@ python repo_audit.py ^
   --verbose
 ```
 
-### A new `--dest` on every run
+### A fresh `--dest` on every run
 
-`--dest` must be empty, so a timestamp in its name saves picking one by hand:
+To always start from fresh clones, put a timestamp in the folder name:
 
 ```bash
 # Bash, Git Bash, zsh
@@ -196,8 +203,15 @@ A text file with one path per line, relative to the repository root. Blank lines
 | `docs/` | folder | the folder exists (ends with `/`) |
 | `.github/workflows/*.yml` | pattern | at least one file matches (`*`, `?` or `[...]`) |
 | `**/Dockerfile` | pattern | `**` matches any number of folders, including none |
+| `!.env` | forbidden file | the file does **not** exist |
+| `!**/*.bak` | forbidden pattern | **no** file matches |
 
-Matching is case-sensitive, on every operating system.
+Any entry becomes forbidden with a leading `!`. The same path cannot be both required and forbidden.
+
+- **OK**: every required item is present and no forbidden item is found.
+- **Pending**: a required item is missing, or a forbidden item is found. The workbook lists which, in **Missing items** and **Forbidden found**.
+
+Matching is case-sensitive, on every operating system. Use `[Aa]` to accept both cases of a letter.
 
 ```text
 # checklist.txt
@@ -205,56 +219,103 @@ README.md
 LICENSE
 .github/workflows/
 **/Dockerfile
+
+# must not exist
+!.env
+!**/*.bak
 ```
 
 ## What it does
 
 For each repository of `--org` (or of `--repos-file`; archived ones skipped unless `--include-archived` or listed), on the branch given by `--branch` (`main` below):
 
-1. **No commits** → status *main branch is empty*.
-2. **Clone** with `gh repo clone ... -- --filter=blob:none --no-checkout --branch main`: history and folder listings only, no file contents. If `main` does not exist → status *Repo has no main branch*. There is no fallback to another branch.
+1. **Look up** the repository when it comes from `--repos-file`. Not found → status *Error*. No commits → status *main branch is empty*.
+2. **Get the latest commit of `main`**:
+   - **Fresh `--dest`**: clone with `gh repo clone ... -- --filter=blob:none --no-checkout --branch main`: history and folder listings only, no file contents.
+   - **Reused `--dest`**: no clone; check that the folder is a clone of this repository and `git fetch` the latest `main` into it.
+   - If `main` does not exist → status *Repo has no main branch*. There is no fallback to another branch.
 3. **Empty `main`** (a commit with no files) → status *main branch is empty*.
-4. **Check** each item against the latest `main` commit: files and folders with `git ls-tree HEAD -- <path>`; patterns by listing names under the pattern's fixed folder prefix (`git ls-tree -r --name-only HEAD -- <prefix>/`) and matching them.
-5. **Sparse checkout** of the checklist paths only, then `git checkout main`. Nothing else is written to `--dest`. If the checkout fails (for example, a path your operating system cannot store), the check result stands and **Notes** says so.
-6. **Status**: *OK* when every item is present, *Pending* when any is missing, *Error* when cloning or git fails (the message goes to **Notes**). One failing repository never stops the run.
+4. **Check** each item against that commit: files and folders with `git ls-tree <commit> -- <path>`; patterns by listing names under the pattern's fixed folder prefix and matching them.
+5. **Sparse checkout** of the checklist paths only (required and forbidden), and move the local `main` to the commit checked. Nothing else is written to `--dest`. If the checkout fails (for example, a path your operating system cannot store), the check result stands and **Notes** says so.
+6. **Status**: *OK*, *Pending* or *Error* (the message goes to **Notes**). One failing repository never stops the run.
 
-At the end the script prints a summary and writes the workbook.
+At the end the script writes the workbook, records what is in `--dest` (in `--dest/.repo-audit.json`) and prints a summary table.
+
+Exit codes: `0` all repositories processed, `1` at least one repository has status *Error*, `2` the run could not start or the workbook could not be written.
+
+## Reusing clones
+
+Point `--dest` at the folder of an earlier run to skip cloning: each repository is fetched (`git fetch`) so the check uses the latest commit of the branch, which is much faster than cloning again.
+
+- A folder that is not empty must hold **every** repository to audit: as a clone, or as an entry of that earlier run (repositories that had no `main` or did not exist leave no folder, and are tried again). If any is missing, the run stops before doing anything and lists them; use an empty `--dest` instead, or the same repository list as before.
+- Each clone must belong to the repository of the same name in `--org`; a folder that is a clone of something else gets status *Error*.
+- Other folders in `--dest` are ignored.
+- The local branch in each clone is moved to the latest commit, and only the checklist paths are checked out. Do not keep work of your own in these folders.
+
+```sh
+# first run: clones
+python repo_audit.py --org <org> --repos-file repos.txt --checklist checklist.txt --dest ./clones
+# later runs: fetch only
+python repo_audit.py --org <org> --repos-file repos.txt --checklist checklist.txt --dest ./clones
+```
 
 ## Watching it work
 
-Every run prints its six stages: read settings, open the workbook, check the gh login, list the repositories, audit them, write the workbook. Each repository gets one line as it finishes, with its status and how long it took.
+Every run prints six stages: read settings, open the workbook, check the gh login, list the repositories, audit them, write the workbook. Then a summary table.
 
-Slow stages never go quiet: while a whole group is being listed, a line every 10 seconds says it is still running, and while repositories are audited, a line every 20 seconds says how many are done. Listing a group with thousands of repositories can take minutes; use `--repos-file` when you only need some.
+In a terminal, the output is colored and step 5 has a live progress bar with the time left. Each repository gets one line as it finishes, with its status, time, `↻` when its clone was reused, and what is missing or forbidden:
+
+```text
+━━ 5/6  Audit 4 repositories, 4 at a time ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   • cloning into /path/to/clones
+
+   [1/4] ✖ Error                    ghost     0.9s
+   [2/4] ⊘ Repo has no main branch  web       4.7s
+   [3/4] ● Pending                  api       8.5s  1 missing, 1 forbidden
+   [4/4] ✔ OK                       worker   10.8s
+   ████████████████████████████ 4/4 100%  00:11 elapsed
+```
+
+```text
+━━ Summary ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+   Status                      Repository  Missing          Forbidden found    Time
+   ─────────────────────────────────────────────────────────────────────────────
+   ✖ Error                     ghost       Listed in --repos-file, but not f…  0.9s
+   ● Pending                   api         LICENSE          .env               8.5s
+   ⊘ Repo has no main branch   web         not checked                         4.7s
+   ✔ OK                        worker      —                —                 10.8s
+   ─────────────────────────────────────────────────────────────────────────────
+   ✔ OK 1   ● Pending 1   ⊘ Repo has no main branch 1   ✖ Error 1
+```
+
+When the output is not a terminal (redirected, or `--color never`), there are no colors and no live bar; instead a line every 20 seconds says how many repositories are done, so a long run never looks stuck.
 
 Add `--verbose` (or `-v`) to also see, under each repository, every step it went through and every `git` and `gh` command, with its duration and exit code:
 
 ```text
-Step 5/6: Audit 2 repositories, 2 at a time, into /path/to/empty/dir
-    [1/2] web: Repo has no main branch  [3.3s]
-        - Clone branch main, history and folder listings only, into /path/to/empty/dir/web
-            $ gh repo clone <host>/<org>/web /path/to/empty/dir/web -- --filter=blob:none --no-checkout --branch main  [3.3s, exit 1]
-        - Branch main does not exist
-
-    [2/2] api: Pending (1 missing)  [4.1s]
-        - Clone branch main, history and folder listings only, into /path/to/empty/dir/api
-            $ gh repo clone <host>/<org>/api /path/to/empty/dir/api -- --filter=blob:none --no-checkout --branch main  [3.3s]
-            $ git rev-parse --short=12 HEAD  [0.0s]
-            $ git rev-parse HEAD^{tree}  [0.0s]
-        - Latest commit on main: 15109309a22d
-        - Check README.md (file)
-            $ git ls-tree HEAD -- README.md  [0.0s]
-          present
-        - Check LICENSE (file)
-            $ git ls-tree HEAD -- LICENSE  [0.0s]
-          MISSING
-        - Check out only the checklist paths: /README.md /LICENSE
-            $ git sparse-checkout set --no-cone /README.md /LICENSE  [0.1s]
-            $ git checkout main  [0.6s]
+   [3/4] ● Pending                  api       8.5s  1 missing, 1 forbidden
+   │ Clone branch main (history and folder listings only) into /path/to/clones/api
+   │     $ gh repo clone <host>/<org>/api /path/to/clones/api -- --filter=blob:none --no-checkout --branch main  3.8s
+   │ Latest commit on main: 15109309a22d
+   │ Check README.md  (file)
+   │     $ git ls-tree HEAD -- README.md  0.1s
+   │     ✔ present
+   │ Check LICENSE  (file)
+   │     $ git ls-tree HEAD -- LICENSE  0.1s
+   │     ✖ missing
+   │ Check .env  (file, forbidden)
+   │     $ git ls-tree HEAD -- .env  0.1s
+   │     ✖ found, but it must not exist
+   │ Check out only the checklist paths
+   │     $ git sparse-checkout set --no-cone /README.md /LICENSE /.env  0.1s
+   │     $ git checkout main  0.6s
 ```
 
-Repositories are processed in parallel, but each one's steps are printed together when it finishes, so blocks never mix. Add `--jobs 1` to see them in list order. To keep a copy, redirect the output: `python repo_audit.py ... --verbose > audit.log`.
+Repositories are processed in parallel, but each one's steps are printed together when it finishes, so blocks never mix. Add `--jobs 1` to see them in list order.
 
-Exit codes: `0` all repositories processed, `1` at least one repository has status *Error*, `2` the run could not start or the workbook could not be written.
+### Log file
+
+Every run also writes a plain-text log, without colors, next to the workbook: `audit-20261231-093000.log` for `--output audit.xlsx`. It always holds everything, including the `--verbose` steps of every repository, so you can look into a run afterwards without having used `--verbose`. Change its place with `--log-file`, or turn it off with `--no-log-file`.
 
 ## The workbook
 
@@ -269,31 +330,36 @@ One row per repository.
 | Branch | script | the `--branch` value, or *N/A* |
 | Commit | script | short commit SHA of that branch |
 | Checked at | script | date and time of the run |
-| Status | script | *OK*, *Pending*, *Repo has no main branch*, *main branch is empty* or *Error* (with your `--branch` in place of `main`) |
-| Missing items | script | checklist entries not found |
-| Present items | script | checklist entries found |
-| Reviewed | you | default *No*, drop-down *Yes* / *No* |
-| Fixed | you | default *No*, drop-down *Yes* / *No* |
-| Fix applied | you | default *N/A* |
-| Fixed by | you | default *N/A* |
-| Fixed at | you | default *N/A* |
+| Status | script | *OK*, *Pending*, *Repo has no main branch*, *main branch is empty* or *Error* (with your `--branch` in place of `main`). Drop-down. |
+| Missing items | script | required items not found |
+| Forbidden found | script | forbidden items found |
+| Present items | script | required items found |
+| Reviewed | you | drop-down *Yes* / *No*, default *No* |
+| Fixed | you | drop-down *Yes* / *No*, default *No* |
+| Fix applied | you | drop-down: *N/A*, *Added missing items*, *Removed forbidden items*, *Added and removed items*, *Other (see Notes)*. Default *N/A*. |
+| Fixed by | you | free text, default *N/A* |
+| Fixed at | you | date only (Excel rejects anything else), default *N/A* |
 | Notes | script | error message, or a note that the repository is gone |
+
+Drop-down columns accept only the values in their list; Excel refuses anything typed by hand. Lists, defaults and which columns are drop-downs or dates are set in `report.toml`. **Status** has a drop-down so you can flag a row yourself, but the next run sets it again from the checklist.
 
 ### Details sheet
 
-One row per repository and checklist item: Group, Repository, Item, Type (*file*, *folder*, *pattern*) and Result (*Present* / *Missing*). Repositories whose branch was not checked have no rows here.
+One row per repository and checklist item: Group, Repository, Item, Rule (*Required* / *Forbidden*), Type (*file*, *folder*, *pattern*) and Result: *Present* or *Missing* for required items, *Found* or *Absent* for forbidden ones. Repositories whose branch was not checked have no rows here.
 
 ### Running again
 
-Point `--output` at the same workbook and `--dest` at a new empty directory:
+Point `--output` at the same workbook:
 
 - Script columns are refreshed.
-- **Reviewed**, **Fixed**, **Fix applied**, **Fixed by** and **Fixed at** keep what you typed. Rows are matched by Group and Repository.
+- **Reviewed**, **Fixed**, **Fix applied**, **Fixed by** and **Fixed at** keep what you filled in. Rows are matched by Group and Repository.
 - A repository that is no longer in the group keeps its row, with a note in **Notes**.
 - With `--repos-file`, only the listed rows are refreshed; the other rows of the group are kept as they were.
 - Rows of other groups in the same workbook are kept, so one workbook can track several groups.
 - The previous file is saved as `<output>.bak`.
 - A hidden `_meta` sheet records which column is which, so renaming headers or sheets in `report.toml` never loses data.
+
+To start over instead, add `--overwrite`: the workbook is replaced by a new one with only this run's repositories, every manual column back to its default, and no `.bak`.
 
 Close the workbook in Excel before running: an open file cannot be replaced, and the script stops before cloning anything.
 
@@ -307,28 +373,31 @@ Everything about the workbook is set in [`report.toml`](report.toml), which list
 | `[audit]` | `columns` | visible Audit columns and their order. Columns left out are hidden, not deleted. `group` and `repository` are required. |
 | `[audit.headers]` | one per column | header text |
 | `[audit.widths]` | one per column | column width |
+| `[status]` | `dropdown` | `true` for a drop-down of the status labels in the Status column |
 | `[status.labels]` | `ok`, `pending`, `no_branch`, `empty_branch`, `error` | text of each status; `{branch}` becomes the `--branch` value |
 | `[status.colors]` | same keys | fill color of each status |
+| `[manual]` | `dates` | manual columns that accept only a date (default `["fixed_at"]`) |
 | `[manual.defaults]` | `reviewed`, `fixed`, `fix_applied`, `fixed_by`, `fixed_at` | value of a new row |
-| `[manual.dropdowns]` | same keys | drop-down options; `[]` for free text. No commas or double quotes. |
+| `[manual.dropdowns]` | same keys | drop-down options; `[]` for free text. No commas or double quotes; 255 characters per list at most. |
 | `[details]` | `columns` | Details columns and their order. Columns left out are not written. |
 | `[details.headers]`, `[details.widths]` | one per column | header text, column width |
 | `[details.kinds]` | `file`, `dir`, `glob` | text of each item kind |
-| `[details.results]` | `present`, `missing` | text of each result |
-| `[details.colors]` | `present`, `missing` | fill color of each result |
-| `[style]` | `header_fill`, `header_font_color`, `header_bold`, `freeze_header`, `autofilter`, `wrap_text`, `date_format`, `item_separator` | header look, frozen header row, filters, text wrap, Excel date format, separator between items |
+| `[details.rules]` | `required`, `forbidden` | text of each rule |
+| `[details.results]` | `present`, `missing`, `found`, `absent` | text of each result |
+| `[details.colors]` | same keys | fill color of each result |
+| `[style]` | `header_fill`, `header_font_color`, `header_bold`, `freeze_header`, `autofilter`, `wrap_text`, `date_format`, `date_only_format`, `item_separator` | header look, frozen header row, filters, text wrap, Excel formats for Checked at and the date columns, separator between items |
 | `[messages]` | `removed`, `not_applicable`, `not_found` | note for a repository that is gone, text for empty cells, note for a `--repos-file` name not in the group |
 
-Column keys: `group`, `repository`, `branch`, `commit`, `checked_at`, `status`, `missing`, `present`, `reviewed`, `fixed`, `fix_applied`, `fixed_by`, `fixed_at`, `notes` (Audit) and `group`, `repository`, `item`, `kind`, `result` (Details).
+Column keys: `group`, `repository`, `branch`, `commit`, `checked_at`, `status`, `missing`, `forbidden`, `present`, `reviewed`, `fixed`, `fix_applied`, `fixed_by`, `fixed_at`, `notes` (Audit) and `group`, `repository`, `item`, `rule`, `kind`, `result` (Details).
 
-Example: Portuguese labels and no Commit column.
+Example: Portuguese labels, your own list of fixes, and no Commit column.
 
 ```toml
 [sheets]
 audit = "Auditoria"
 
 [audit]
-columns = ["group", "repository", "branch", "checked_at", "status", "missing",
+columns = ["group", "repository", "branch", "checked_at", "status", "missing", "forbidden",
            "present", "reviewed", "fixed", "fix_applied", "fixed_by", "fixed_at", "notes"]
 
 [audit.headers]
@@ -348,6 +417,7 @@ fixed = "Não"
 [manual.dropdowns]
 reviewed = ["Sim", "Não"]
 fixed = ["Sim", "Não"]
+fix_applied = ["N/A", "Arquivo adicionado", "Arquivo removido", "Outro (ver Notas)"]
 ```
 
 ## Troubleshooting
@@ -355,13 +425,15 @@ fixed = ["Sim", "Não"]
 | Message | Fix |
 |---|---|
 | `gh is not logged in to <host>` | `gh auth login --hostname <host>` |
-| `--dest must be empty` | pass a new or empty directory |
+| `--dest is not empty, but N of the M repositories to audit are not in it` | use an empty `--dest`, or the `--dest` of an earlier run with the same repositories |
+| `--dest holds clones of ...` | that folder belongs to another group or host; use another `--dest` |
 | `cannot write ...: close it in Excel` | close the workbook and run again |
 | `report config: unknown key '...'` | fix the key name; see the table above |
 | Status *Error*, Notes mention authentication | check that your `gh` account can read the repository |
 | No repositories found | check `--org` and `--base-url`, and that your account can see the repositories |
 | Step 4 takes minutes | the group is large; pass `--repos-file` with the repositories you need |
 | `repos file line N: ... belongs to '...'` | that entry is from another owner; audit it in a separate run with its own `--org` |
+| Strange characters instead of colors or icons | run with `--color never`, or use a terminal with UTF-8 (Windows Terminal, Git Bash, VS Code) |
 
 ## License
 

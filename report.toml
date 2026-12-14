@@ -17,8 +17,8 @@ details = "Details"      # one row per repository and checklist item
 # "group" and "repository" are required: they identify each row between runs.
 columns = [
   "group", "repository", "branch", "commit", "checked_at", "status",
-  "missing", "present", "reviewed", "fixed", "fix_applied", "fixed_by",
-  "fixed_at", "notes",
+  "missing", "forbidden", "present", "reviewed", "fixed", "fix_applied",
+  "fixed_by", "fixed_at", "notes",
 ]
 
 [audit.headers]
@@ -28,8 +28,9 @@ branch = "Branch"
 commit = "Commit"
 checked_at = "Checked at"
 status = "Status"
-missing = "Missing items"
-present = "Present items"
+missing = "Missing items"        # required items not found
+forbidden = "Forbidden found"    # forbidden items found
+present = "Present items"        # required items found
 reviewed = "Reviewed"
 fixed = "Fixed"
 fix_applied = "Fix applied"
@@ -45,24 +46,28 @@ commit = 14
 checked_at = 18
 status = 24
 missing = 40
+forbidden = 35
 present = 40
 reviewed = 11
 fixed = 9
-fix_applied = 40
+fix_applied = 28
 fixed_by = 18
-fixed_at = 18
+fixed_at = 14
 notes = 40
 
 # ---------------------------------------------------------------------------
 # Status column
 # ---------------------------------------------------------------------------
+[status]
+dropdown = true   # pick the status from a list; the next run sets it again
+
 # {branch} is replaced with the branch being audited (--branch, default main).
 [status.labels]
-ok = "OK"                                  # every checklist item is present
-pending = "Pending"                        # at least one item is missing
+ok = "OK"                                  # all required items present, no forbidden item found
+pending = "Pending"                        # a required item is missing, or a forbidden one is found
 no_branch = "Repo has no {branch} branch"
 empty_branch = "{branch} branch is empty"  # no commits, or no files on the branch
-error = "Error"                          # clone or git failed; see Notes
+error = "Error"                            # lookup, clone or git failed; see Notes
 
 [status.colors]
 ok = "C6EFCE"
@@ -74,6 +79,11 @@ error = "FFC7CE"
 # ---------------------------------------------------------------------------
 # Manual columns: filled in by hand and kept on every new run
 # ---------------------------------------------------------------------------
+[manual]
+# Columns that accept only a date (Excel rejects anything else).
+# A date column cannot also have a drop-down.
+dates = ["fixed_at"]
+
 [manual.defaults]
 reviewed = "No"
 fixed = "No"
@@ -81,12 +91,13 @@ fix_applied = "N/A"
 fixed_by = "N/A"
 fixed_at = "N/A"
 
-# Drop-down options for each manual column. An empty list means free text.
-# Options cannot contain commas or double quotes.
+# Drop-down options for each manual column. Only these values are accepted.
+# An empty list means free text. Options cannot contain commas or double quotes,
+# and all options of one list together must fit in 255 characters.
 [manual.dropdowns]
 reviewed = ["Yes", "No"]
 fixed = ["Yes", "No"]
-fix_applied = []
+fix_applied = ["N/A", "Added missing items", "Removed forbidden items", "Added and removed items", "Other (see Notes)"]
 fixed_by = []
 fixed_at = []
 
@@ -95,12 +106,13 @@ fixed_at = []
 # ---------------------------------------------------------------------------
 [details]
 # Columns, left to right. Columns left out are not written.
-columns = ["group", "repository", "item", "kind", "result"]
+columns = ["group", "repository", "item", "rule", "kind", "result"]
 
 [details.headers]
 group = "Group"
 repository = "Repository"
 item = "Item"
+rule = "Rule"
 kind = "Type"
 result = "Result"
 
@@ -108,6 +120,7 @@ result = "Result"
 group = 18
 repository = 30
 item = 45
+rule = 11
 kind = 10
 result = 12
 
@@ -117,13 +130,22 @@ file = "file"        # plain path
 dir = "folder"       # path ending in '/'
 glob = "pattern"     # path with *, ? or [
 
+# Required lines, and forbidden lines (starting with '!').
+[details.rules]
+required = "Required"
+forbidden = "Forbidden"
+
 [details.results]
-present = "Present"
-missing = "Missing"
+present = "Present"   # required, found      (good)
+missing = "Missing"   # required, not found  (bad)
+found = "Found"       # forbidden, found     (bad)
+absent = "Absent"     # forbidden, not found (good)
 
 [details.colors]
 present = "C6EFCE"
 missing = "FFC7CE"
+found = "FFC7CE"
+absent = "C6EFCE"
 
 # ---------------------------------------------------------------------------
 # Look and feel
@@ -136,12 +158,13 @@ freeze_header = true
 autofilter = true
 wrap_text = true
 date_format = "yyyy-mm-dd hh:mm"   # Excel number format for "Checked at"
-item_separator = "\n"              # between items in Missing / Present
+date_only_format = "yyyy-mm-dd"    # Excel number format for the date columns
+item_separator = "\n"              # between items in Missing / Forbidden / Present
 
 # ---------------------------------------------------------------------------
 # Texts written by the script
 # ---------------------------------------------------------------------------
 [messages]
-removed = "Not found in the group on the last run"   # Notes of a repository that is gone
-not_applicable = "N/A"                               # empty Branch, Commit and item cells
+removed = "Not found in the group on the last run"                 # Notes of a repository that is gone
 not_found = "Listed in --repos-file, but not found in the group"   # Notes of an unknown name
+not_applicable = "N/A"                                             # empty Branch, Commit and item cells

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Audit the repositories of a GitHub organization or user for required files
-and folders on one branch (``main`` by default), and write the results to an Excel workbook.
+"""Audit the repositories of a GitHub organization or user for required and
+forbidden files and folders on one branch (``main`` by default), and write the
+results to an Excel workbook.
 
 See README.md for the full manual.
 """
@@ -9,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
 import copy
 import datetime as dt
 import json
@@ -23,6 +25,7 @@ import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, TextIO
 from urllib.parse import urlparse
 
 try:
@@ -36,16 +39,18 @@ except ImportError:  # pragma: no cover
 DEFAULT_BRANCH = "main"
 EMPTY_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 META_SHEET = "_meta"
+DEST_MANIFEST = ".repo-audit.json"  # written in --dest; lets a later run reuse the clones
+EXCEL_DATE_2000 = 36526             # 2000-01-01 as an Excel serial date
 
 # Column keys of the Audit sheet. Labels, order and widths live in report.toml.
 AUDIT_KEYS = (
     "group", "repository", "branch", "commit", "checked_at", "status",
-    "missing", "present", "reviewed", "fixed", "fix_applied", "fixed_by",
-    "fixed_at", "notes",
+    "missing", "forbidden", "present", "reviewed", "fixed", "fix_applied",
+    "fixed_by", "fixed_at", "notes",
 )
 # Columns filled in by people. They are kept between runs.
 MANUAL_KEYS = ("reviewed", "fixed", "fix_applied", "fixed_by", "fixed_at")
-DETAIL_KEYS = ("group", "repository", "item", "kind", "result")
+DETAIL_KEYS = ("group", "repository", "item", "rule", "kind", "result")
 STATUS_KEYS = ("ok", "pending", "no_branch", "empty_branch", "error")
 
 # Built-in defaults. report.toml overrides any of them.
@@ -61,6 +66,7 @@ DEFAULT_CONFIG: dict = {
             "checked_at": "Checked at",
             "status": "Status",
             "missing": "Missing items",
+            "forbidden": "Forbidden found",
             "present": "Present items",
             "reviewed": "Reviewed",
             "fixed": "Fixed",
@@ -71,9 +77,9 @@ DEFAULT_CONFIG: dict = {
         },
         "widths": {
             "group": 18, "repository": 30, "branch": 10, "commit": 14,
-            "checked_at": 18, "status": 24, "missing": 40, "present": 40,
-            "reviewed": 11, "fixed": 9, "fix_applied": 40, "fixed_by": 18,
-            "fixed_at": 18, "notes": 40,
+            "checked_at": 18, "status": 24, "missing": 40, "forbidden": 35,
+            "present": 40, "reviewed": 11, "fixed": 9, "fix_applied": 28,
+            "fixed_by": 18, "fixed_at": 14, "notes": 40,
         },
     },
     "status": {
@@ -92,6 +98,7 @@ DEFAULT_CONFIG: dict = {
             "empty_branch": "F8CBAD",
             "error": "FFC7CE",
         },
+        "dropdown": True,
     },
     "manual": {
         "defaults": {
@@ -104,10 +111,12 @@ DEFAULT_CONFIG: dict = {
         "dropdowns": {
             "reviewed": ["Yes", "No"],
             "fixed": ["Yes", "No"],
-            "fix_applied": [],
+            "fix_applied": ["N/A", "Added missing items", "Removed forbidden items",
+                            "Added and removed items", "Other (see Notes)"],
             "fixed_by": [],
             "fixed_at": [],
         },
+        "dates": ["fixed_at"],
     },
     "details": {
         "columns": list(DETAIL_KEYS),
@@ -115,13 +124,15 @@ DEFAULT_CONFIG: dict = {
             "group": "Group",
             "repository": "Repository",
             "item": "Item",
+            "rule": "Rule",
             "kind": "Type",
             "result": "Result",
         },
-        "widths": {"group": 18, "repository": 30, "item": 45, "kind": 10, "result": 12},
+        "widths": {"group": 18, "repository": 30, "item": 45, "rule": 11, "kind": 10, "result": 12},
         "kinds": {"file": "file", "dir": "folder", "glob": "pattern"},
-        "results": {"present": "Present", "missing": "Missing"},
-        "colors": {"present": "C6EFCE", "missing": "FFC7CE"},
+        "rules": {"required": "Required", "forbidden": "Forbidden"},
+        "results": {"present": "Present", "missing": "Missing", "found": "Found", "absent": "Absent"},
+        "colors": {"present": "C6EFCE", "missing": "FFC7CE", "found": "FFC7CE", "absent": "C6EFCE"},
     },
     "style": {
         "header_fill": "1F4E78",
@@ -131,6 +142,7 @@ DEFAULT_CONFIG: dict = {
         "autofilter": True,
         "wrap_text": True,
         "date_format": "yyyy-mm-dd hh:mm",
+        "date_only_format": "yyyy-mm-dd",
         "item_separator": "\n",
     },
     "messages": {
@@ -141,15 +153,6 @@ DEFAULT_CONFIG: dict = {
 }
 
 HEX_COLOR = re.compile(r"^[0-9A-Fa-f]{6}$")
-print_lock = threading.Lock()
-_trace = threading.local()  # step log of the repository the current thread works on
-
-
-def trace(message: str) -> None:
-    """Record a step; printed with --verbose."""
-    log = getattr(_trace, "log", None)
-    if log is not None:
-        log.append(message)
 
 
 class AuditError(Exception):
@@ -161,6 +164,177 @@ class CommandError(Exception):
         self.cmd = cmd
         self.output = output
         super().__init__(f"{' '.join(cmd[:3])}...: {output}")
+
+
+# --------------------------------------------------------------------------
+# Console output and log file
+# --------------------------------------------------------------------------
+
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+STATUS_STYLE = {  # icon, color
+    "ok": ("✔", "32"),
+    "pending": ("●", "33"),
+    "no_branch": ("⊘", "35"),
+    "empty_branch": ("○", "35"),
+    "error": ("✖", "31"),
+}
+
+
+def paint(text: str, *codes: str) -> str:
+    """Wrap text in ANSI styles; the Console strips them when colors are off."""
+    return f"\x1b[{';'.join(codes)}m{text}\x1b[0m" if codes else text
+
+
+def bold(text: str) -> str:
+    return paint(text, "1")
+
+
+def dim(text: str) -> str:
+    return paint(text, "2")
+
+
+def clock(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+
+def enable_windows_ansi() -> None:
+    if sys.platform != "win32":
+        return
+    with contextlib.suppress(Exception):
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+
+
+class Console:
+    """Prints to the screen (with colors and a live progress bar when interactive)
+    and copies every line, without colors, to the run's log file."""
+
+    def __init__(self, color: bool, log_file: TextIO | None):
+        self.color = color
+        self.log_file = log_file
+        self.lock = threading.RLock()
+        self.bar: Callable[[], str] | None = None
+        self.width = min(shutil.get_terminal_size((100, 20)).columns, 110)
+
+    # -- low level -----------------------------------------------------------
+    def _screen(self, text: str) -> None:
+        sys.stdout.write(text if self.color else ANSI.sub("", text))
+
+    def _clear_bar(self) -> None:
+        if self.bar and self.color:
+            self._screen("\r\x1b[2K")
+
+    def _draw_bar(self) -> None:
+        if self.bar and self.color:
+            self._screen(self.bar())
+            sys.stdout.flush()
+
+    def print(self, text: str = "", screen: bool = True, log: bool = True) -> None:
+        with self.lock:
+            if screen:
+                self._clear_bar()
+                self._screen(text + "\n")
+                self._draw_bar()
+                sys.stdout.flush()
+            if log and self.log_file:
+                self.log_file.write(ANSI.sub("", text) + "\n")
+                self.log_file.flush()
+
+    def refresh_bar(self) -> None:
+        with self.lock:
+            self._clear_bar()
+            self._draw_bar()
+
+    # -- building blocks -----------------------------------------------------
+    def stage(self, number: int, total: int, title: str) -> None:
+        head = f"━━ {number}/{total}  {title} "
+        self.print()
+        self.print(paint(head + "━" * max(3, self.width - len(head) - 2), "1", "36"))
+
+    def info(self, text: str) -> None:
+        self.print(f"   {paint('•', '36')} {text}")
+
+    def field(self, name: str, value: str) -> None:
+        self.print(f"   {dim(f'{name:<14}')} {value}")
+
+    def warn(self, text: str) -> None:
+        self.print(f"   {paint('⚠ ' + text, '33')}")
+
+    def error(self, text: str) -> None:
+        with self.lock:
+            self._clear_bar()
+            sys.stderr.write(ANSI.sub("", f"error: {text}") + "\n" if not self.color
+                             else paint("✖ error: ", "1", "31") + text + "\n")
+            sys.stderr.flush()
+            if self.log_file:
+                self.log_file.write(f"error: {text}\n")
+                self.log_file.flush()
+
+    def trace_block(self, entries: list[tuple[str, str]], screen: bool) -> None:
+        """Steps of one repository: on screen with --verbose, always in the log file."""
+        for kind, text in entries:
+            self.print(render_trace(kind, text), screen=screen)
+        if entries:
+            self.print("", screen=screen)
+
+    @contextlib.contextmanager
+    def ticker(self, bar: Callable[[], str], line: Callable[[], str], every: float):
+        """Interactive: a live line redrawn every second. Otherwise: a plain line every few seconds."""
+        stop = threading.Event()
+        start = time.monotonic()
+
+        def run() -> None:
+            last = start
+            while not stop.wait(1.0):
+                if self.color:
+                    self.refresh_bar()
+                elif time.monotonic() - last >= every:
+                    last = time.monotonic()
+                    self.print(f"   {dim('…')} {line()}", log=False)
+
+        with self.lock:
+            self.bar = bar
+            self._draw_bar()
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+            with self.lock:
+                self._clear_bar()
+                self.bar = None
+                sys.stdout.flush()
+
+
+def render_trace(kind: str, text: str) -> str:
+    rail = dim("   │")
+    if kind == "step":
+        return f"{rail} {text}"
+    if kind == "cmd":
+        return f"{rail}     {dim(text)}"
+    if kind == "good":
+        return f"{rail}     {paint('✔ ' + text, '32')}"
+    if kind == "bad":
+        return f"{rail}     {paint('✖ ' + text, '31')}"
+    if kind == "warn":
+        return f"{rail}     {paint('⚠ ' + text, '33')}"
+    return f"{rail}     {text}"
+
+
+_trace = threading.local()  # step log of the repository the current thread works on
+
+
+def trace(kind: str, text: str) -> None:
+    log = getattr(_trace, "log", None)
+    if log is not None:
+        log.append((kind, text))
 
 
 # --------------------------------------------------------------------------
@@ -209,7 +383,14 @@ def check_columns(name: str, columns: list[str], allowed: tuple[str, ...], requi
         raise AuditError(f"report config: '{name}' must include: {', '.join(missing)}")
 
 
-def load_report_config(path: Path | None) -> tuple[dict, Path | None]:
+def check_list_options(where: str, options: list[str]) -> None:
+    if any("," in o or '"' in o for o in options):
+        raise AuditError(f"report config: '{where}' options cannot contain commas or double quotes")
+    if len(",".join(options)) > 255:
+        raise AuditError(f"report config: '{where}' is longer than Excel allows (255 characters)")
+
+
+def load_report_config(path: Path | None, branch: str) -> tuple[dict, Path | None]:
     """Load report.toml on top of the built-in defaults and validate the result."""
     if path is None:
         candidate = Path(__file__).with_name("report.toml")
@@ -224,6 +405,10 @@ def load_report_config(path: Path | None) -> tuple[dict, Path | None]:
             raise AuditError(f"report config {path}: {exc}") from exc
     cfg = merge_config(DEFAULT_CONFIG, override)
 
+    labels = cfg["status"]["labels"]
+    for key, label in labels.items():
+        labels[key] = label.replace("{branch}", branch)
+
     check_columns("audit.columns", cfg["audit"]["columns"], AUDIT_KEYS, ("group", "repository"))
     check_columns("details.columns", cfg["details"]["columns"], DETAIL_KEYS, ())
 
@@ -236,10 +421,14 @@ def load_report_config(path: Path | None) -> tuple[dict, Path | None]:
             raise AuditError(f"report config: '{where}' must be a 6-digit hex color like 'C6EFCE'")
 
     for key, options in cfg["manual"]["dropdowns"].items():
-        if any("," in o or '"' in o for o in options):
-            raise AuditError(f"report config: 'manual.dropdowns.{key}' options cannot contain commas or quotes")
-        if len(",".join(options)) > 255:
-            raise AuditError(f"report config: 'manual.dropdowns.{key}' is longer than Excel allows (255 chars)")
+        check_list_options(f"manual.dropdowns.{key}", options)
+    if cfg["status"]["dropdown"]:
+        check_list_options("status.labels (used by status.dropdown)", list(labels.values()))
+    for key in cfg["manual"]["dates"]:
+        if key not in MANUAL_KEYS:
+            raise AuditError(f"report config: 'manual.dates' accepts only {', '.join(MANUAL_KEYS)}, not '{key}'")
+        if cfg["manual"]["dropdowns"][key]:
+            raise AuditError(f"report config: '{key}' cannot be both a date and a drop-down")
 
     names = list(cfg["sheets"].values())
     if len(set(names)) != len(names) or META_SHEET in names or any(not n.strip() for n in names):
@@ -253,26 +442,30 @@ def load_report_config(path: Path | None) -> tuple[dict, Path | None]:
 
 @dataclass(frozen=True)
 class Item:
-    raw: str    # as written in the checklist
-    path: str   # normalized, without trailing slash
-    kind: str   # file | dir | glob
+    raw: str          # as written in the checklist, without the leading '!'
+    path: str         # normalized, without trailing slash
+    kind: str         # file | dir | glob
+    forbidden: bool   # True: the repository must NOT have it
 
 
 def load_checklist(path: Path) -> list[Item]:
     if not path.is_file():
         raise AuditError(f"checklist not found: {path}")
     items: list[Item] = []
-    seen: set[str] = set()
+    seen: dict[str, bool] = {}
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
         text = line.strip()
         if not text or text.startswith("#"):
             continue
+        forbidden = text.startswith("!")
+        if forbidden:
+            text = text[1:].strip()
         norm = text.replace("\\", "/")
         while norm.startswith("./"):
             norm = norm[2:]
         norm = norm.lstrip("/")
         if not norm or ".." in norm.split("/"):
-            raise AuditError(f"checklist line {number}: invalid path '{text}'")
+            raise AuditError(f"checklist line {number}: invalid path '{line.strip()}'")
         if any(ch in norm for ch in "*?["):
             kind = "glob"
         elif norm.endswith("/"):
@@ -281,9 +474,11 @@ def load_checklist(path: Path) -> list[Item]:
             kind = "file"
         clean = norm.rstrip("/") if kind == "dir" else norm
         if clean in seen:
+            if seen[clean] != forbidden:
+                raise AuditError(f"checklist line {number}: '{clean}' is both required and forbidden")
             continue
-        seen.add(clean)
-        items.append(Item(raw=text, path=clean, kind=kind))
+        seen[clean] = forbidden
+        items.append(Item(raw=text, path=clean, kind=kind, forbidden=forbidden))
     if not items:
         raise AuditError(f"checklist is empty: {path}")
     return items
@@ -294,6 +489,10 @@ def sparse_patterns(items: list[Item]) -> list[str]:
     return [f"/{i.path}/" if i.kind == "dir" else f"/{i.path}" for i in items]
 
 
+def describe(item: Item) -> str:
+    return f"{item.raw}  {dim('(' + item.kind + (', forbidden' if item.forbidden else '') + ')')}"
+
+
 # --------------------------------------------------------------------------
 # GitHub and git
 # --------------------------------------------------------------------------
@@ -302,7 +501,7 @@ GIT_PREFIX = ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh au
 
 
 def shown(cmd: list[str]) -> str:
-    """Command line as printed by --verbose, without the credential plumbing."""
+    """Command line as logged, without the credential plumbing."""
     if cmd[:len(GIT_PREFIX)] == GIT_PREFIX:
         cmd = ["git", *cmd[len(GIT_PREFIX):]]
     return " ".join(f'"{c}"' if " " in c else c for c in cmd)
@@ -314,23 +513,20 @@ def run(cmd: list[str], env: dict, cwd: Path | None = None) -> str:
         cmd, cwd=cwd, env=env, capture_output=True, text=True,
         encoding="utf-8", errors="replace",
     )
-    status = "" if proc.returncode == 0 else f", exit {proc.returncode}"
-    trace(f"            $ {shown(cmd)}  [{time.monotonic() - start:.1f}s{status}]")
+    took = f"{time.monotonic() - start:.1f}s"
+    trace("cmd", f"$ {shown(cmd)}  {took}" + ("" if proc.returncode == 0 else f"  exit {proc.returncode}"))
     if proc.returncode != 0:
         raise CommandError(cmd, (proc.stderr or proc.stdout).strip())
     return proc.stdout
 
 
 def git(env: dict, repo_dir: Path, *args: str) -> str:
-    # gh acts as the credential helper, so lazy blob fetches work on private repos.
+    # gh acts as the credential helper, so lazy fetches work on private repos.
     return run([*GIT_PREFIX, *args], env, cwd=repo_dir)
 
 
 def list_repositories(org: str, env: dict) -> list[dict]:
-    out = run(
-        ["gh", "repo", "list", org, "--limit", "5000", "--json", "name,isArchived,isEmpty"],
-        env,
-    )
+    out = run(["gh", "repo", "list", org, "--limit", "5000", "--json", "name,isArchived,isEmpty"], env)
     return sorted(json.loads(out), key=lambda r: r["name"].lower())
 
 
@@ -376,30 +572,6 @@ def lookup_repository(host: str, org: str, name: str, env: dict) -> dict | None:
     return json.loads(out)
 
 
-class Heartbeat:
-    """Print a line every few seconds while a slow step runs, so it never looks stuck."""
-
-    def __init__(self, text, every: float = 10.0):  # text: a string, or a function returning one
-        self.text, self.every = text, every
-        self.stop = threading.Event()
-        self.thread = threading.Thread(target=self._beat, daemon=True)
-
-    def _beat(self) -> None:
-        start = time.monotonic()
-        while not self.stop.wait(self.every):
-            with print_lock:
-                text = self.text() if callable(self.text) else self.text
-                print(f"    ... {text} ({time.monotonic() - start:.0f}s)")
-
-    def __enter__(self) -> "Heartbeat":
-        self.thread.start()
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.stop.set()
-        self.thread.join()
-
-
 def has_branch(host: str, org: str, name: str, branch: str, env: dict) -> bool:
     try:
         # GitHub redirects a renamed branch to its new name, so compare the name.
@@ -411,17 +583,40 @@ def has_branch(host: str, org: str, name: str, branch: str, env: dict) -> bool:
         raise
 
 
+def remote_slug(url: str) -> str:
+    """'owner/name' (lower case) of a clone URL, HTTPS or SSH."""
+    ref = url.strip().rstrip("/")
+    if ref.endswith(".git"):
+        ref = ref[:-4]
+    if "://" in ref:
+        ref = urlparse(ref).path
+    elif ":" in ref:
+        ref = ref.split(":", 1)[1]
+    return "/".join(p for p in ref.split("/") if p).lower()
+
+
 @dataclass
 class RepoResult:
     name: str
     status: str
     branch: str = ""
     commit: str = ""
-    present: list[Item] = field(default_factory=list)
-    missing: list[Item] = field(default_factory=list)
+    present: list[Item] = field(default_factory=list)    # required, found
+    missing: list[Item] = field(default_factory=list)    # required, not found
+    found: list[Item] = field(default_factory=list)      # forbidden, found
+    absent: list[Item] = field(default_factory=list)     # forbidden, not found
     note: str = ""
-    log: list[str] = field(default_factory=list)
+    reused: bool = False
+    log: list[tuple[str, str]] = field(default_factory=list)
     seconds: float = 0.0
+
+    def problems(self) -> str:
+        parts = []
+        if self.missing:
+            parts.append(f"{len(self.missing)} missing")
+        if self.found:
+            parts.append(f"{len(self.found)} forbidden")
+        return ", ".join(parts)
 
 
 def glob_to_regex(pattern: str) -> re.Pattern:
@@ -453,22 +648,21 @@ def glob_to_regex(pattern: str) -> re.Pattern:
     return re.compile("".join(out) + r"\Z")
 
 
-def item_exists(env: dict, repo_dir: Path, item: Item) -> bool:
-    """Existence only: reads tree entries of HEAD, never file content."""
+def item_exists(env: dict, repo_dir: Path, ref: str, item: Item) -> bool:
+    """Existence only: reads tree entries of ``ref``, never file content."""
     if item.kind == "glob":
         # List names only under the pattern's literal folder prefix, then match.
-        parts = item.path.split("/")
         literal = []
-        for part in parts[:-1]:
+        for part in item.path.split("/")[:-1]:
             if any(ch in part for ch in "*?["):
                 break
             literal.append(part)
         prefix = "/".join(literal)
-        args = ["ls-tree", "-r", "--name-only", "HEAD"] + (["--", prefix + "/"] if prefix else [])
+        args = ["ls-tree", "-r", "--name-only", ref] + (["--", prefix + "/"] if prefix else [])
         regex = glob_to_regex(item.path)
         return any(regex.match(name) for name in git(env, repo_dir, *args).splitlines())
     # One exact path per call; ls-tree reads only the trees on the way to it.
-    out = git(env, repo_dir, "ls-tree", "HEAD", "--", item.path)
+    out = git(env, repo_dir, "ls-tree", ref, "--", item.path)
     wanted = "tree" if item.kind == "dir" else "blob"
     for line in out.splitlines():
         meta, _, name = line.partition("\t")
@@ -485,7 +679,7 @@ def audit_repository(repo: dict, ctx: dict) -> RepoResult:
     try:
         result = _audit_repository(repo, ctx)
     except Exception as exc:  # keep going whatever happens to one repository
-        trace(f"        - Unexpected failure: {exc}")
+        trace("bad", f"Unexpected failure: {exc}")
         result = RepoResult(repo["name"], "error", branch=ctx["branch"], note=str(exc)[:500])
     result.log, _trace.log = _trace.log, None
     result.seconds = time.monotonic() - start
@@ -498,74 +692,158 @@ def _audit_repository(repo: dict, ctx: dict) -> RepoResult:
     branch = ctx["branch"]
 
     if repo.get("lookup"):  # listed in --repos-file: ask for this repository only
-        trace(f"        - Look up {org}/{name}")
+        trace("step", f"Look up {org}/{name}")
         try:
             info = lookup_repository(host, org, name, env)
         except CommandError as exc:
-            trace("        - Lookup failed")
+            trace("bad", "Lookup failed")
             return RepoResult(name, "error", branch=branch, note=exc.output[:500])
         if info is None:
-            trace(f"        - Not found in {org}, or not visible to your gh account")
+            trace("bad", f"Not found in {org}, or not visible to your gh account")
             return RepoResult(name, "error", note=ctx["not_found"])
         repo, name = info, info["name"]
 
     if repo.get("isEmpty"):
-        trace("        - Repository has no commits: nothing to clone")
+        trace("warn", "Repository has no commits: nothing to clone")
         return RepoResult(name, "empty_branch", branch=branch)
 
-    repo_dir = dest / name
-    trace(f"        - Clone branch {branch}, history and folder listings only, into {repo_dir}")
-    try:
-        run(
-            ["gh", "repo", "clone", f"{host}/{org}/{name}", str(repo_dir), "--",
-             "--filter=blob:none", "--no-checkout", "--branch", branch],
-            env,
-        )
-    except CommandError as exc:
-        if f"Remote branch {branch} not found" in exc.output:
-            trace(f"        - Branch {branch} does not exist")
-            shutil.rmtree(repo_dir, ignore_errors=True)
-            return RepoResult(name, "no_branch")
-        trace(f"        - Clone failed; asking the API whether branch {branch} exists")
+    existing = ctx["existing"].get(name.lower())
+    if existing is not None:
+        # --dest already holds this clone: bring the branch up to date instead of cloning.
+        repo_dir, reused = existing, True
+        trace("step", f"Reuse the clone in {repo_dir}")
         try:
-            if not has_branch(host, org, name, branch, env):
-                trace(f"        - Branch {branch} does not exist")
+            origin = git(env, repo_dir, "remote", "get-url", "origin").strip()
+        except CommandError as exc:
+            trace("bad", "Not a git clone")
+            return RepoResult(name, "error", branch=branch, note=f"{repo_dir} is not a git clone: {exc.output[:300]}")
+        if remote_slug(origin) != f"{org}/{name}".lower():
+            trace("bad", f"Folder is a clone of {origin}")
+            return RepoResult(name, "error", branch=branch,
+                             note=f"Folder '{repo_dir.name}' in --dest is a clone of {origin}")
+        trace("step", f"Fetch the latest commit of {branch}")
+        try:
+            git(env, repo_dir, "fetch", "--no-tags", "origin",
+                f"+refs/heads/{branch}:refs/remotes/origin/{branch}")
+        except CommandError as exc:
+            if "couldn't find remote ref" in exc.output.lower():
+                trace("warn", f"Branch {branch} does not exist")
+                return RepoResult(name, "no_branch", reused=True)
+            trace("bad", "Fetch failed")
+            return RepoResult(name, "error", branch=branch, note=exc.output[:500], reused=True)
+        ref = f"refs/remotes/origin/{branch}"
+    else:
+        repo_dir, reused = dest / name, False
+        trace("step", f"Clone branch {branch} (history and folder listings only) into {repo_dir}")
+        try:
+            run(["gh", "repo", "clone", f"{host}/{org}/{name}", str(repo_dir), "--",
+                 "--filter=blob:none", "--no-checkout", "--branch", branch], env)
+        except CommandError as exc:
+            if f"Remote branch {branch} not found" in exc.output:
+                trace("warn", f"Branch {branch} does not exist")
                 shutil.rmtree(repo_dir, ignore_errors=True)
                 return RepoResult(name, "no_branch")
-        except CommandError:
-            pass
-        trace("        - Clone failed")
-        return RepoResult(name, "error", branch=branch, note=exc.output[:500])
+            trace("step", f"Clone failed; ask the API whether branch {branch} exists")
+            try:
+                if not has_branch(host, org, name, branch, env):
+                    trace("warn", f"Branch {branch} does not exist")
+                    shutil.rmtree(repo_dir, ignore_errors=True)
+                    return RepoResult(name, "no_branch")
+            except CommandError:
+                pass
+            trace("bad", "Clone failed")
+            return RepoResult(name, "error", branch=branch, note=exc.output[:500])
+        ref = "HEAD"
 
     try:
-        commit = git(env, repo_dir, "rev-parse", "--short=12", "HEAD").strip()
-        tree = git(env, repo_dir, "rev-parse", "HEAD^{tree}").strip()
-        trace(f"        - Latest commit on {branch}: {commit}")
+        commit = git(env, repo_dir, "rev-parse", "--short=12", ref).strip()
+        tree = git(env, repo_dir, "rev-parse", f"{ref}^{{tree}}").strip()
+        trace("step", f"Latest commit on {branch}: {bold(commit)}")
         if tree == EMPTY_TREE_SHA1:
-            trace("        - The commit has no files")
-            return RepoResult(name, "empty_branch", branch=branch, commit=commit)
-        # Checks read HEAD directly, so they do not depend on the checkout below.
-        result = RepoResult(name, "ok", branch=branch, commit=commit)
+            trace("warn", "The commit has no files")
+            return RepoResult(name, "empty_branch", branch=branch, commit=commit, reused=reused)
+        # Checks read the commit directly, so they do not depend on the checkout below.
+        result = RepoResult(name, "ok", branch=branch, commit=commit, reused=reused)
         for item in items:
-            trace(f"        - Check {item.raw} ({item.kind})")
-            found = item_exists(env, repo_dir, item)
-            (result.present if found else result.missing).append(item)
-            trace(f"          {'present' if found else 'MISSING'}")
+            trace("step", f"Check {describe(item)}")
+            exists = item_exists(env, repo_dir, ref, item)
+            if item.forbidden:
+                (result.found if exists else result.absent).append(item)
+                trace("bad" if exists else "good", "found, but it must not exist" if exists else "absent")
+            else:
+                (result.present if exists else result.missing).append(item)
+                trace("good" if exists else "bad", "present" if exists else "missing")
     except CommandError as exc:
-        trace("        - git failed while checking")
-        return RepoResult(name, "error", branch=branch, note=exc.output[:500])
-    if result.missing:
+        trace("bad", "git failed while checking")
+        return RepoResult(name, "error", branch=branch, note=exc.output[:500], reused=reused)
+    if result.missing or result.found:
         result.status = "pending"
 
-    trace("        - Check out only the checklist paths: " + " ".join(sparse_patterns(items)))
+    trace("step", "Check out only the checklist paths")
     try:
         git(env, repo_dir, "sparse-checkout", "set", "--no-cone", *sparse_patterns(items))
-        git(env, repo_dir, "checkout", branch)
+        if reused:  # move the local branch to the commit just fetched
+            git(env, repo_dir, "checkout", "-B", branch, ref)
+        else:
+            git(env, repo_dir, "checkout", branch)
     except CommandError as exc:
         # e.g. a path this operating system cannot store; the check result still stands.
-        trace("        - Checkout failed; the check result stands")
+        trace("warn", "Checkout failed; the check result stands")
         result.note = f"Checked, but the checkout failed: {exc.output[:400]}"
     return result
+
+
+# --------------------------------------------------------------------------
+# --dest: fresh or reused
+# --------------------------------------------------------------------------
+
+def read_dest_manifest(dest: Path) -> dict:
+    path = dest / DEST_MANIFEST
+    if not path.is_file():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def write_dest_manifest(dest: Path, host: str, org: str, branch: str, results: list[RepoResult]) -> None:
+    manifest = read_dest_manifest(dest)
+    repos = manifest.get("repos", {})
+    for res in results:
+        repos[res.name.lower()] = {"name": res.name, "status": res.status, "cloned": (dest / res.name).is_dir()}
+    manifest.update({"host": host, "org": org, "branch": branch,
+                     "updated": dt.datetime.now().isoformat(timespec="seconds"), "repos": repos})
+    with contextlib.suppress(OSError):
+        (dest / DEST_MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def prepare_dest(dest: Path, host: str, org: str, names: list[str]) -> tuple[Path, dict[str, Path]]:
+    """Return the destination and the clones it already holds, by lower-case name.
+
+    An empty (or new) folder means a fresh run. A non-empty one must hold every
+    repository to audit, as a clone or as an entry of an earlier run's manifest."""
+    dest = dest.resolve()
+    if dest.exists() and not dest.is_dir():
+        raise AuditError(f"--dest is not a directory: {dest}")
+    if not dest.exists() or not any(dest.iterdir()):
+        dest.mkdir(parents=True, exist_ok=True)
+        return dest, {}
+
+    manifest = read_dest_manifest(dest)
+    if manifest and (manifest.get("host", host).lower() != host.lower()
+                     or manifest.get("org", org).lower() != org.lower()):
+        raise AuditError(f"--dest holds clones of {manifest.get('host')}/{manifest.get('org')}, "
+                         f"not {host}/{org}: use another --dest")
+    folders = {p.name.lower(): p for p in dest.iterdir() if p.is_dir() and (p / ".git").exists()}
+    known = set(folders) | set(manifest.get("repos", {}))
+    absent = [n for n in names if n.lower() not in known]
+    if absent:
+        shown_names = ", ".join(absent[:15]) + (f" and {len(absent) - 15} more" if len(absent) > 15 else "")
+        raise AuditError(
+            f"--dest is not empty, but {len(absent)} of the {len(names)} repositories to audit are not in it: "
+            f"{shown_names}. Use an empty --dest, or the --dest of an earlier run with the same repositories.")
+    return dest, folders
 
 
 # --------------------------------------------------------------------------
@@ -592,8 +870,7 @@ def load_previous(path: Path, cfg: dict) -> dict[tuple[str, str], dict]:
 
     sheet_name, keys = None, None
     if META_SHEET in wb.sheetnames:
-        meta = wb[META_SHEET]
-        for row in meta.iter_rows(values_only=True):
+        for row in wb[META_SHEET].iter_rows(values_only=True):
             if row and row[0] == "audit_sheet":
                 sheet_name = row[1]
             elif row and row[0] == "audit_columns":
@@ -602,8 +879,7 @@ def load_previous(path: Path, cfg: dict) -> dict[tuple[str, str], dict]:
         sheet_name = cfg["sheets"]["audit"]
     if sheet_name not in wb.sheetnames:
         return {}
-    ws = wb[sheet_name]
-    rows = ws.iter_rows(values_only=True)
+    rows = wb[sheet_name].iter_rows(values_only=True)
     header = next(rows, None)
     if header is None:
         return {}
@@ -624,7 +900,7 @@ def fill(color: str) -> PatternFill:
 
 
 def write_sheet(ws, keys: list[str], headers: dict, widths: dict, rows: list[dict], cfg: dict,
-                hidden: set[str] = frozenset()) -> None:
+                hidden: set[str] = frozenset(), date_only: set[str] = frozenset()) -> None:
     style = cfg["style"]
     head_font = Font(bold=style["header_bold"], color=style["header_font_color"])
     ws.append([headers[k] for k in keys])
@@ -632,9 +908,9 @@ def write_sheet(ws, keys: list[str], headers: dict, widths: dict, rows: list[dic
         cell = ws.cell(row=1, column=col)
         cell.font = head_font
         cell.fill = fill(style["header_fill"])
-        dim = ws.column_dimensions[get_column_letter(col)]
-        dim.width = widths[key]
-        dim.hidden = key in hidden
+        dim_ = ws.column_dimensions[get_column_letter(col)]
+        dim_.width = widths[key]
+        dim_.hidden = key in hidden
     wrap = Alignment(wrap_text=style["wrap_text"], vertical="top")
     for row in rows:
         ws.append([row.get(k) for k in keys])
@@ -642,7 +918,9 @@ def write_sheet(ws, keys: list[str], headers: dict, widths: dict, rows: list[dic
         for col, key in enumerate(keys, start=1):
             cell = ws.cell(row=r, column=col)
             cell.alignment = wrap
-            if isinstance(cell.value, dt.datetime):
+            if key in date_only:
+                cell.number_format = style["date_only_format"]
+            elif isinstance(cell.value, dt.datetime):
                 cell.number_format = style["date_format"]
             color = row.get("_colors", {}).get(key)
             if color:
@@ -660,6 +938,7 @@ def build_rows(results: list[RepoResult], previous: dict, org: str, checked_at: 
     sep = cfg["style"]["item_separator"]
     na = cfg["messages"]["not_applicable"]
     status_by_label = {v: k for k, v in labels.items()}
+    d = cfg["details"]
 
     audit_rows: list[dict] = []
     detail_rows: list[dict] = []
@@ -677,6 +956,7 @@ def build_rows(results: list[RepoResult], previous: dict, org: str, checked_at: 
             "checked_at": checked_at,
             "status": labels[res.status],
             "missing": sep.join(i.raw for i in res.missing) if checked else na,
+            "forbidden": sep.join(i.raw for i in res.found) if checked else na,
             "present": sep.join(i.raw for i in res.present) if checked else na,
             "notes": res.note,
             "_colors": {"status": colors[res.status]},
@@ -686,17 +966,18 @@ def build_rows(results: list[RepoResult], previous: dict, org: str, checked_at: 
             row[mkey] = value if value not in (None, "") else cfg["manual"]["defaults"][mkey]
         audit_rows.append(row)
 
-        d = cfg["details"]
-        for item, present in [(i, True) for i in res.present] + [(i, False) for i in res.missing]:
-            result_key = "present" if present else "missing"
-            detail_rows.append({
-                "group": org,
-                "repository": res.name,
-                "item": item.raw,
-                "kind": d["kinds"][item.kind],
-                "result": d["results"][result_key],
-                "_colors": {"result": d["colors"][result_key]},
-            })
+        groups = [(res.present, "present"), (res.missing, "missing"), (res.found, "found"), (res.absent, "absent")]
+        for items, result_key in groups:
+            for item in items:
+                detail_rows.append({
+                    "group": org,
+                    "repository": res.name,
+                    "item": item.raw,
+                    "rule": d["rules"]["forbidden" if item.forbidden else "required"],
+                    "kind": d["kinds"][item.kind],
+                    "result": d["results"][result_key],
+                    "_colors": {"result": d["colors"][result_key]},
+                })
 
     # Rows from earlier runs that were not audited now are kept with their manual data.
     # Only a full-group run can tell that a repository is gone, so only then is it noted.
@@ -715,7 +996,30 @@ def build_rows(results: list[RepoResult], previous: dict, org: str, checked_at: 
     return audit_rows, detail_rows
 
 
-def write_workbook(path: Path, audit_rows: list[dict], detail_rows: list[dict], cfg: dict) -> None:
+def list_validation(options: list[str]) -> DataValidation:
+    dv = DataValidation(type="list", formula1=f'"{",".join(options)}"', allow_blank=True)
+    dv.showErrorMessage = True
+    dv.errorStyle = "stop"
+    dv.errorTitle = "Pick a value"
+    dv.error = "Choose one of the values in the list."
+    return dv
+
+
+def date_validation() -> DataValidation:
+    dv = DataValidation(type="date", operator="greaterThanOrEqual", formula1=str(EXCEL_DATE_2000),
+                        allow_blank=True)
+    dv.showErrorMessage = True
+    dv.errorStyle = "stop"
+    dv.errorTitle = "Date only"
+    dv.error = "Enter a date, for example 2026-12-31."
+    dv.showInputMessage = True
+    dv.promptTitle = "Date"
+    dv.prompt = "Enter a date (yyyy-mm-dd)."
+    return dv
+
+
+def write_workbook(path: Path, audit_rows: list[dict], detail_rows: list[dict], cfg: dict,
+                   backup: bool = True) -> None:
     wb = Workbook()
     audit_ws = wb.active
     audit_ws.title = cfg["sheets"]["audit"]
@@ -724,15 +1028,20 @@ def write_workbook(path: Path, audit_rows: list[dict], detail_rows: list[dict], 
     hidden = [k for k in AUDIT_KEYS if k not in visible]  # kept so no data is lost
     audit_keys = visible + hidden
     write_sheet(audit_ws, audit_keys, cfg["audit"]["headers"], cfg["audit"]["widths"],
-                audit_rows, cfg, hidden=set(hidden))
+                audit_rows, cfg, hidden=set(hidden), date_only=set(cfg["manual"]["dates"]))
 
-    last_row = max(audit_ws.max_row, 2)
+    validations: dict[str, DataValidation] = {}
     for key, options in cfg["manual"]["dropdowns"].items():
-        if not options:
-            continue
+        if options:
+            validations[key] = list_validation(options)
+    for key in cfg["manual"]["dates"]:
+        validations[key] = date_validation()
+    if cfg["status"]["dropdown"]:
+        validations["status"] = list_validation(list(cfg["status"]["labels"].values()))
+    last_row = max(audit_ws.max_row, 2) + 1000  # room for rows added by hand
+    for key, dv in validations.items():
         letter = get_column_letter(audit_keys.index(key) + 1)
-        dv = DataValidation(type="list", formula1=f'"{",".join(options)}"', allow_blank=True)
-        dv.add(f"{letter}2:{letter}{last_row + 1000}")
+        dv.add(f"{letter}2:{letter}{last_row}")
         audit_ws.add_data_validation(dv)
 
     details_ws = wb.create_sheet(cfg["sheets"]["details"])
@@ -750,7 +1059,7 @@ def write_workbook(path: Path, audit_rows: list[dict], detail_rows: list[dict], 
     tmp = Path(tmp_name)
     try:
         wb.save(tmp)
-        if path.exists():
+        if backup and path.exists():
             shutil.copy2(path, path.with_name(path.name + ".bak"))
         os.replace(tmp, path)
     except PermissionError as exc:
@@ -760,17 +1069,69 @@ def write_workbook(path: Path, audit_rows: list[dict], detail_rows: list[dict], 
 
 
 # --------------------------------------------------------------------------
+# Screen pieces
+# --------------------------------------------------------------------------
+
+def status_tag(status: str, labels: dict, width: int = 0) -> str:
+    icon, color = STATUS_STYLE[status]
+    return paint(f"{icon} {labels[status]:<{width}}", "1", color)
+
+
+def progress_bar(done: int, total: int, start: float, width: int = 28) -> str:
+    elapsed = time.monotonic() - start
+    filled = int(width * done / total) if total else width
+    bar = paint("█" * filled, "36") + dim("░" * (width - filled))
+    left = f"  ~{clock(elapsed / done * (total - done))} left" if 0 < done < total else ""
+    pct = f"{100 * done // total if total else 100:>3}%"
+    return f"   {bar} {bold(f'{done}/{total}')} {pct}  {dim(clock(elapsed) + ' elapsed' + left)}"
+
+
+def short(text: str, width: int) -> str:
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def summary_table(results: list[RepoResult], labels: dict) -> list[str]:
+    order = {k: i for i, k in enumerate(("error", "pending", "no_branch", "empty_branch", "ok"))}
+    rows = sorted(results, key=lambda r: (order[r.status], r.name.lower()))
+    status_w = max(len(labels[r.status]) for r in rows) + 2
+    name_w = min(max(len(r.name) for r in rows), 40)
+    item_w = 30
+    head = (f"   {'Status':<{status_w + 2}} {'Repository':<{name_w}}  {'Missing':<{item_w}}  "
+            f"{'Forbidden found':<{item_w}}  {'Time':>6}")
+    rule = "   " + "─" * (len(head) - 3)
+    lines = [bold(head), dim(rule)]
+    for r in rows:
+        if r.status in ("ok", "pending"):
+            missing = short(", ".join(i.raw for i in r.missing) or "—", item_w)
+            found = short(", ".join(i.raw for i in r.found) or "—", item_w)
+            cells = (f"{paint(f'{missing:<{item_w}}', '31' if r.missing else '2')}  "
+                     f"{paint(f'{found:<{item_w}}', '31' if r.found else '2')}")
+        else:  # not checked: show why instead
+            why = short(r.note.splitlines()[-1] if r.note else "not checked", item_w * 2 + 2)
+            cells = dim(f"{why:<{item_w * 2 + 2}}")
+        lines.append(f"   {status_tag(r.status, labels, status_w)} {short(r.name, name_w):<{name_w}}  "
+                     f"{cells}  {dim(f'{r.seconds:5.1f}s')}")
+    lines.append(dim(rule))
+    totals = "   ".join(f"{status_tag(k, labels)} {bold(str(n))}"
+                       for k in STATUS_KEYS if (n := sum(r.status == k for r in results)))
+    lines.append(f"   {totals}")
+    return lines
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Clone every repository of a GitHub group, check one branch for "
-                    "required files and folders, and write the results to an Excel workbook.",
+        description="Check one branch of every repository of a GitHub group for required and "
+                    "forbidden files and folders, and write the results to an Excel workbook.",
     )
     p.add_argument("--org", required=True, help="GitHub organization or user to audit")
-    p.add_argument("--checklist", required=True, type=Path, help="file listing the required paths")
-    p.add_argument("--dest", required=True, type=Path, help="empty directory to clone into")
+    p.add_argument("--checklist", required=True, type=Path,
+                   help="file listing the required paths (and forbidden ones, starting with '!')")
+    p.add_argument("--dest", required=True, type=Path,
+                   help="folder for the clones: empty, or the --dest of an earlier run to reuse its clones")
     p.add_argument("--branch", default=DEFAULT_BRANCH,
                    help=f"branch to check in every repository (default: {DEFAULT_BRANCH})")
     p.add_argument("--base-url", default="https://github.com",
@@ -783,13 +1144,31 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="audit only the repositories listed in this file (default: all of --org)")
     p.add_argument("--include-archived", action="store_true",
                    help="also audit archived repositories (repositories in --repos-file are always audited)")
-    p.add_argument("--verbose", "-v", action="store_true",
-                   help="print every step and command, per repository")
     p.add_argument("--jobs", type=int, default=4, help="repositories processed in parallel (default: 4)")
+    p.add_argument("--verbose", "-v", action="store_true",
+                   help="print every step and command of each repository (always written to the log file)")
+    p.add_argument("--color", choices=("auto", "always", "never"), default="auto",
+                   help="colors and live progress bar (default: auto, on in a terminal)")
+    p.add_argument("--log-file", type=Path, default=None,
+                   help="where to save the run log (default: next to --output, named after it and the time)")
+    p.add_argument("--no-log-file", action="store_true", help="do not save a log file")
+    p.add_argument("--overwrite", action="store_true",
+                   help="write a brand-new workbook: ignore the existing one (manual columns included), no .bak")
     args = p.parse_args(argv)
     if args.jobs < 1:
         p.error("--jobs must be at least 1")
     return args
+
+
+def use_color(mode: str) -> bool:
+    if mode != "auto":
+        return mode == "always"
+    if os.environ.get("NO_COLOR"):
+        return False
+    if sys.stdout.isatty():
+        return True
+    # Git Bash (mintty) shows a pipe, not a console, but understands colors.
+    return bool(os.environ.get("MSYSTEM")) and os.environ.get("TERM", "dumb") != "dumb"
 
 
 def host_from_url(base_url: str) -> str:
@@ -806,136 +1185,172 @@ def check_branch_name(branch: str) -> None:
         raise AuditError(f"invalid --branch: {branch!r}")
 
 
-def prepare_dest(dest: Path) -> Path:
-    dest = dest.resolve()
-    if dest.exists():
-        if not dest.is_dir():
-            raise AuditError(f"--dest is not a directory: {dest}")
-        if any(dest.iterdir()):
-            raise AuditError(f"--dest must be empty: {dest}")
-    else:
-        dest.mkdir(parents=True)
-    return dest
+def open_log_file(args: argparse.Namespace, started: dt.datetime) -> tuple[TextIO | None, Path | None]:
+    if args.no_log_file:
+        return None, None
+    output = args.output.resolve()
+    path = (args.log_file or output.with_name(f"{output.stem}-{started:%Y%m%d-%H%M%S}.log")).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return open(path, "w", encoding="utf-8"), path
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     # Show each line as soon as it is printed, also in terminals that buffer pipes (e.g. Git Bash).
-    sys.stdout.reconfigure(line_buffering=True)
-    verbose = args.verbose
-    _trace.log = [] if verbose else None
-
-    def step(number: int, text: str) -> None:
-        print(f"\nStep {number}/6: {text}")
-
-    def detail(text: str) -> None:
-        print(f"    - {text}")
-
-    def flush() -> None:
-        """Print the commands run so far on this thread (--verbose)."""
-        if _trace.log:
-            print("\n".join(_trace.log))
-            _trace.log.clear()
-
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    color = use_color(args.color)
+    if color:
+        enable_windows_ansi()
+    started = dt.datetime.now().replace(microsecond=0)
     try:
-        step(1, "Read settings")
+        log_file, log_path = open_log_file(args, started)
+    except OSError as exc:
+        print(f"error: cannot create the log file: {exc}", file=sys.stderr)
+        return 2
+    con = Console(color, log_file)
+    try:
+        return run_audit(args, con, started, log_path)
+    finally:
+        if log_file:
+            log_file.close()
+
+
+def run_audit(args: argparse.Namespace, con: Console, started: dt.datetime, log_path: Path | None) -> int:
+    verbose = args.verbose
+    _trace.log = []  # commands run on this thread before the audit starts
+
+    def flush_trace() -> None:
+        con.trace_block(_trace.log, screen=verbose)
+        _trace.log = []
+
+    con.print(bold("repo-audit") + dim(f"  ·  {started:%Y-%m-%d %H:%M:%S}"))
+    try:
+        con.stage(1, 6, "Read settings")
         for tool in ("gh", "git"):
             if shutil.which(tool) is None:
                 raise AuditError(f"'{tool}' was not found on PATH")
         check_branch_name(args.branch)
-        cfg, cfg_path = load_report_config(args.report_config)
+        cfg, cfg_path = load_report_config(args.report_config, args.branch)
         labels = cfg["status"]["labels"]
-        for key, label in labels.items():
-            labels[key] = label.replace("{branch}", args.branch)
         items = load_checklist(args.checklist)
         host = host_from_url(args.base_url)
-        detail(f"Host {host}, group {args.org}, branch {args.branch}")
-        detail(f"Spreadsheet settings: {cfg_path or 'built-in defaults'}")
-        detail(f"Checklist {args.checklist}: {len(items)} items")
-        for item in items:
-            print(f"        {item.raw} ({item.kind})")
+        con.field("Host", host)
+        con.field("Group", args.org)
+        con.field("Branch", args.branch)
+        con.field("Settings", str(cfg_path or "built-in defaults"))
+        con.field("Log file", str(log_path) if log_path else "off")
+        required = [i for i in items if not i.forbidden]
+        forbidden = [i for i in items if i.forbidden]
+        con.field("Checklist", f"{args.checklist}  {dim(f'({len(required)} required, {len(forbidden)} forbidden)')}")
+        for item in required:
+            con.print(f"   {' ' * 14} {paint('+', '32')} {describe(item)}")
+        for item in forbidden:
+            con.print(f"   {' ' * 14} {paint('!', '31')} {describe(item)}")
 
-        step(2, "Open the workbook")
+        con.stage(2, 6, "Open the workbook")
         output = args.output.resolve()
         check_output_writable(output)
-        previous = load_previous(output, cfg)
-        if output.exists():
-            detail(f"{output}: {len(previous)} rows from earlier runs; manual columns will be kept")
+        if args.overwrite:
+            previous = {}  # a brand-new workbook: nothing is read from the old one
+            if output.exists():
+                con.info(f"{output}  {dim('(--overwrite: replaced by a new workbook, without backup)')}")
+            else:
+                con.info(f"{output}  {dim('(new file)')}")
+        elif output.exists():
+            previous = load_previous(output, cfg)
+            con.info(f"{output}  {dim(f'({len(previous)} rows from earlier runs; manual columns are kept)')}")
         else:
-            detail(f"{output}: new file")
+            previous = {}
+            con.info(f"{output}  {dim('(new file)')}")
 
-        step(3, f"Check the gh login on {host}")
+        con.stage(3, 6, f"Check the gh login on {host}")
         env = dict(os.environ, GH_HOST=host, GH_PROMPT_DISABLED="1", GIT_TERMINAL_PROMPT="0")
         try:
             run(["gh", "auth", "status", "--hostname", host], env)
         except CommandError as exc:
             raise AuditError(f"gh is not logged in to {host}: run 'gh auth login --hostname {host}'") from exc
-        flush()
-        detail("Logged in")
+        flush_trace()
+        con.info(paint("✔ Logged in", "32"))
 
         if args.repos_file:
-            step(4, f"Read the repositories listed in {args.repos_file}")
+            con.stage(4, 6, "Read the repository list")
             names = load_repo_names(args.repos_file, args.org)
             # No need to list the whole group: each one is looked up when it is audited.
             repos = [{"name": n, "lookup": True} for n in names]
-            detail(f"{len(names)} repositories; each is looked up in {args.org} when audited")
+            con.info(f"{len(names)} repositories in {args.repos_file}; each is looked up in {args.org} when audited")
         else:
-            step(4, f"List the repositories of {args.org}")
-            detail("Large groups can take a few minutes; use --repos-file to audit only some")
-            with Heartbeat(f"still listing the repositories of {args.org}"):
+            con.stage(4, 6, f"List the repositories of {args.org}")
+            con.info(dim("Large groups can take a few minutes; use --repos-file to audit only some"))
+            begin = time.monotonic()
+            with con.ticker(lambda: f"   {paint('⟳', '36')} Listing… {dim(clock(time.monotonic() - begin))}",
+                            lambda: f"still listing ({clock(time.monotonic() - begin)})", every=10):
                 all_repos = list_repositories(args.org, env)
-            flush()
-            detail(f"{len(all_repos)} repositories in {args.org}")
-            if args.include_archived:
-                repos = all_repos
-            else:
-                repos = [r for r in all_repos if not r["isArchived"]]
-                if len(repos) != len(all_repos):
-                    detail(f"{len(all_repos) - len(repos)} archived skipped (use --include-archived)")
+            flush_trace()
+            con.info(f"{len(all_repos)} repositories in {args.org}")
+            repos = all_repos if args.include_archived else [r for r in all_repos if not r["isArchived"]]
+            if len(repos) != len(all_repos):
+                con.info(dim(f"{len(all_repos) - len(repos)} archived skipped (use --include-archived)"))
         if not repos:
             raise AuditError(f"no repositories found for '{args.org}' on {host}")
-        dest = prepare_dest(args.dest)
+        dest, existing = prepare_dest(args.dest, host, args.org, [r["name"] for r in repos])
     except (AuditError, CommandError) as exc:
-        flush()
-        print(f"error: {exc}", file=sys.stderr)
+        flush_trace()
+        con.error(str(exc))
         return 2
 
-    step(5, f"Audit {len(repos)} repositories, {args.jobs} at a time, into {dest}")
+    mode = (f"reusing the clones in {dest} (fetching the latest {args.branch})" if existing
+            else f"cloning into {dest}")
+    con.stage(5, 6, f"Audit {len(repos)} repositories, {args.jobs} at a time")
+    con.info(mode)
+    con.print()
     ctx = {"env": env, "host": host, "org": args.org, "dest": dest, "items": items, "branch": args.branch,
-           "not_found": cfg["messages"]["not_found"]}
+           "not_found": cfg["messages"]["not_found"], "existing": existing}
     results: list[RepoResult] = []
-    heartbeat = Heartbeat(lambda: f"still working: {len(results)} of {len(repos)} done", every=20.0)
-    with heartbeat, concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+    status_w = max(len(v) for v in labels.values())
+    name_w = min(max(len(r["name"]) for r in repos), 40)
+    begin = time.monotonic()
+    with con.ticker(lambda: progress_bar(len(results), len(repos), begin),
+                    lambda: f"{len(results)} of {len(repos)} done ({clock(time.monotonic() - begin)})", every=20), \
+            concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [pool.submit(audit_repository, r, ctx) for r in repos]
         for done, future in enumerate(concurrent.futures.as_completed(futures), start=1):
             res = future.result()
-            results.append(res)
-            extra = f" ({len(res.missing)} missing)" if res.status == "pending" else ""
-            with print_lock:
-                print(f"    [{done}/{len(repos)}] {res.name}: {labels[res.status]}{extra}  [{res.seconds:.1f}s]")
-                if verbose:
-                    print("\n".join(res.log) + "\n")
+            with con.lock:
+                results.append(res)
+                count = dim(f"[{done:>{len(str(len(repos)))}}/{len(repos)}]")
+                extra = paint(res.problems(), "33") if res.problems() else ""
+                reused = dim(" ↻") if res.reused else ""
+                name = bold(f"{short(res.name, name_w):<{name_w}}")
+                con.print(f"   {count} {status_tag(res.status, labels, status_w)}  {name} "
+                          f"{dim(f'{res.seconds:5.1f}s')}{reused}  {extra}")
+                con.trace_block(res.log, screen=verbose)
+    write_dest_manifest(dest, host, args.org, args.branch, results)
 
-    step(6, "Write the workbook")
+    con.stage(6, 6, "Write the workbook")
     results.sort(key=lambda r: r.name.lower())
-    checked_at = dt.datetime.now().replace(microsecond=0)
-    audit_rows, detail_rows = build_rows(results, previous, args.org, checked_at, cfg,
+    audit_rows, detail_rows = build_rows(results, previous, args.org, started, cfg,
                                          full_group=args.repos_file is None)
     existed = output.exists()
     try:
-        write_workbook(output, audit_rows, detail_rows, cfg)
+        write_workbook(output, audit_rows, detail_rows, cfg, backup=not args.overwrite)
     except AuditError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        con.error(str(exc))
         return 2
-    detail(f"{len(audit_rows)} rows in {cfg['sheets']['audit']}, {len(detail_rows)} in {cfg['sheets']['details']}")
-    if existed:
-        detail(f"Previous version saved as {output.name}.bak")
+    con.info(f"{len(audit_rows)} rows in {cfg['sheets']['audit']}, {len(detail_rows)} in {cfg['sheets']['details']}")
+    if existed and not args.overwrite:
+        con.info(dim(f"Previous version saved as {output.name}.bak"))
 
-    counts = {k: sum(r.status == k for r in results) for k in STATUS_KEYS}
-    summary = ", ".join(f"{labels[k]}: {v}" for k, v in counts.items() if v)
-    print(f"\nDone. {len(results)} repositories. {summary}")
-    print(f"Report: {output}")
-    return 1 if counts["error"] else 0
+    con.print()
+    con.print(paint("━━ Summary " + "━" * max(3, con.width - 13), "1", "36"))
+    for line in summary_table(results, labels):
+        con.print(line)
+    con.print()
+    con.print(f"   {bold('Report')}    {output}")
+    if log_path:
+        con.print(f"   {bold('Log')}       {log_path}")
+    con.print(f"   {bold('Time')}      {clock((dt.datetime.now() - started).total_seconds())}")
+    return 1 if any(r.status == "error" for r in results) else 0
 
 
 if __name__ == "__main__":
