@@ -134,6 +134,7 @@ DEFAULT_CONFIG: dict = {
     },
     "messages": {
         "removed": "Not found in the group on the last run",
+        "not_found": "Listed in --repos-file, but not found in the group",
         "not_applicable": "N/A",
     },
 }
@@ -317,6 +318,44 @@ def list_repositories(org: str, env: dict, include_archived: bool) -> list[dict]
     return sorted(repos, key=lambda r: r["name"].lower())
 
 
+def load_repo_names(path: Path, org: str) -> list[str]:
+    """Read the repositories to audit: a name, owner/name or URL per line."""
+    if not path.is_file():
+        raise AuditError(f"repos file not found: {path}")
+    names: list[str] = []
+    seen: set[str] = set()
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        ref = text.rstrip("/")
+        if ref.endswith(".git"):
+            ref = ref[:-4]
+        if "://" in ref:
+            ref = urlparse(ref).path
+        elif ref.startswith("git@") and ":" in ref:
+            ref = ref.split(":", 1)[1]
+        parts = [part for part in ref.split("/") if part]
+        if len(parts) == 2 and parts[0].lower() != org.lower():
+            raise AuditError(f"repos file line {number}: '{text}' belongs to '{parts[0]}', not '{org}'")
+        if len(parts) not in (1, 2):
+            raise AuditError(f"repos file line {number}: expected a name, owner/name or URL: '{text}'")
+        name = parts[-1]
+        if name.lower() not in seen:
+            seen.add(name.lower())
+            names.append(name)
+    if not names:
+        raise AuditError(f"repos file is empty: {path}")
+    return names
+
+
+def select_repositories(all_repos: list[dict], names: list[str]) -> list[dict]:
+    """Keep the listed repositories, archived ones included. Unknown names are flagged."""
+    by_name = {r["name"].lower(): r for r in all_repos}
+    selected = [by_name.get(n.lower(), {"name": n, "notFound": True}) for n in names]
+    return sorted(selected, key=lambda r: r["name"].lower())
+
+
 def has_branch(host: str, org: str, name: str, branch: str, env: dict) -> bool:
     try:
         # GitHub redirects a renamed branch to its new name, so compare the name.
@@ -397,6 +436,9 @@ def audit_repository(repo: dict, ctx: dict) -> RepoResult:
     name = repo["name"]
     env, host, org, dest, items = ctx["env"], ctx["host"], ctx["org"], ctx["dest"], ctx["items"]
     branch = ctx["branch"]
+
+    if repo.get("notFound"):
+        return RepoResult(name, "error", note=ctx["not_found"])
 
     if repo.get("isEmpty"):
         return RepoResult(name, "empty_branch", branch=branch)
@@ -529,7 +571,7 @@ def write_sheet(ws, keys: list[str], headers: dict, widths: dict, rows: list[dic
 
 
 def build_rows(results: list[RepoResult], previous: dict, org: str, checked_at: dt.datetime,
-               cfg: dict) -> tuple[list[dict], list[dict]]:
+               cfg: dict, full_group: bool = True) -> tuple[list[dict], list[dict]]:
     labels = cfg["status"]["labels"]
     colors = cfg["status"]["colors"]
     sep = cfg["style"]["item_separator"]
@@ -573,24 +615,18 @@ def build_rows(results: list[RepoResult], previous: dict, org: str, checked_at: 
                 "_colors": {"result": d["colors"][result_key]},
             })
 
-    # Keep repositories from earlier runs that are gone now, with their manual data.
+    # Rows from earlier runs that were not audited now are kept with their manual data.
+    # Only a full-group run can tell that a repository is gone, so only then is it noted.
     for key, prev in previous.items():
-        if key in seen or key[0] != org:
+        if key in seen:
             continue
         row = {k: prev.get(k) for k in AUDIT_KEYS}
-        row["notes"] = cfg["messages"]["removed"]
+        if key[0] == org and full_group:
+            row["notes"] = cfg["messages"]["removed"]
         status_key = status_by_label.get(prev.get("status"))
         if status_key:
             row["_colors"] = {"status": colors[status_key]}
         audit_rows.append(row)
-    # Rows of other groups found in the same workbook are kept untouched.
-    for key, prev in previous.items():
-        if key[0] != org:
-            row = {k: prev.get(k) for k in AUDIT_KEYS}
-            status_key = status_by_label.get(prev.get("status"))
-            if status_key:
-                row["_colors"] = {"status": colors[status_key]}
-            audit_rows.append(row)
 
     audit_rows.sort(key=lambda r: (str(r["group"]).lower(), str(r["repository"]).lower()))
     return audit_rows, detail_rows
@@ -660,7 +696,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="Excel workbook to create or update (default: audit.xlsx)")
     p.add_argument("--report-config", type=Path, default=None,
                    help="spreadsheet settings (default: report.toml next to this script)")
-    p.add_argument("--include-archived", action="store_true", help="also audit archived repositories")
+    p.add_argument("--repos-file", type=Path, default=None,
+                   help="audit only the repositories listed in this file (default: all of --org)")
+    p.add_argument("--include-archived", action="store_true",
+                   help="also audit archived repositories (repositories in --repos-file are always audited)")
     p.add_argument("--jobs", type=int, default=4, help="repositories processed in parallel (default: 4)")
     args = p.parse_args(argv)
     if args.jobs < 1:
@@ -717,7 +756,10 @@ def main(argv: list[str] | None = None) -> int:
         except CommandError as exc:
             raise AuditError(f"gh is not logged in to {host}: run 'gh auth login --hostname {host}'") from exc
 
-        repos = list_repositories(args.org, env, args.include_archived)
+        names = load_repo_names(args.repos_file, args.org) if args.repos_file else None
+        repos = list_repositories(args.org, env, include_archived=args.include_archived or bool(names))
+        if names:
+            repos = select_repositories(repos, names)
         if not repos:
             raise AuditError(f"no repositories found for '{args.org}' on {host}")
         dest = prepare_dest(args.dest)
@@ -727,7 +769,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"Auditing branch {args.branch} of {len(repos)} repositories of {args.org} on {host} "
           f"({len(items)} checklist items)")
-    ctx = {"env": env, "host": host, "org": args.org, "dest": dest, "items": items, "branch": args.branch}
+    ctx = {"env": env, "host": host, "org": args.org, "dest": dest, "items": items, "branch": args.branch,
+           "not_found": cfg["messages"]["not_found"]}
     results: list[RepoResult] = []
     done = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -745,7 +788,8 @@ def main(argv: list[str] | None = None) -> int:
 
     results.sort(key=lambda r: r.name.lower())
     checked_at = dt.datetime.now().replace(microsecond=0)
-    audit_rows, detail_rows = build_rows(results, previous, args.org, checked_at, cfg)
+    audit_rows, detail_rows = build_rows(results, previous, args.org, checked_at, cfg,
+                                         full_group=args.repos_file is None)
     try:
         write_workbook(output, audit_rows, detail_rows, cfg)
     except AuditError as exc:

@@ -70,10 +70,31 @@ gh auth login --hostname <host>    # any other GitHub host
 | `--base-url` | no | `https://github.com` | Base URL of the GitHub host, e.g. `https://<host>`. |
 | `--output` | no | `audit.xlsx` | Workbook to create or update. |
 | `--report-config` | no | `report.toml` next to the script | Spreadsheet settings. See [Spreadsheet settings](#spreadsheet-settings). |
-| `--include-archived` | no | off | Also audit archived repositories. |
+| `--repos-file` | no | all of `--org` | Audit only the repositories listed in this file. See [Choosing repositories](#choosing-repositories). |
+| `--include-archived` | no | off | Also audit archived repositories. Repositories in `--repos-file` are always audited. |
 | `--jobs` | no | `4` | Repositories processed in parallel. |
 
 Run `python repo_audit.py --help` for the same list.
+
+## Choosing repositories
+
+By default every repository of `--org` is audited. To audit only some, list them in a text file and pass `--repos-file`. Copy [`repos.example.txt`](repos.example.txt) to start.
+
+```text
+# repos.txt
+api
+<org>/web
+https://<host>/<org>/worker
+```
+
+- One repository per line, as a name, `owner/name` or a clone URL (HTTPS or SSH). Blank lines and lines starting with `#` are ignored.
+- Every entry must belong to `--org`; an entry of another owner stops the run.
+- Names are matched case-insensitively. A name that does not exist in the group gets a row with status *Error* and a note.
+- Listed repositories are audited even if archived.
+
+```sh
+python repo_audit.py --org <org> --repos-file repos.txt --checklist checklist.txt --dest /path/to/empty/dir
+```
 
 ## Checklist
 
@@ -98,7 +119,7 @@ LICENSE
 
 ## What it does
 
-For each repository of `--org` (archived ones skipped unless `--include-archived`), on the branch given by `--branch` (`main` below):
+For each repository of `--org` (or of `--repos-file`; archived ones skipped unless `--include-archived` or listed), on the branch given by `--branch` (`main` below):
 
 1. **No commits** → status *main branch is empty*.
 2. **Clone** with `gh repo clone ... -- --filter=blob:none --no-checkout --branch main`: history and folder listings only, no file contents. If `main` does not exist → status *Repo has no main branch*. There is no fallback to another branch.
@@ -145,6 +166,7 @@ Point `--output` at the same workbook and `--dest` at a new empty directory:
 - Script columns are refreshed.
 - **Reviewed**, **Fixed**, **Fix applied**, **Fixed by** and **Fixed at** keep what you typed. Rows are matched by Group and Repository.
 - A repository that is no longer in the group keeps its row, with a note in **Notes**.
+- With `--repos-file`, only the listed rows are refreshed; the other rows of the group are kept as they were.
 - Rows of other groups in the same workbook are kept, so one workbook can track several groups.
 - The previous file is saved as `<output>.bak`.
 - A hidden `_meta` sheet records which column is which, so renaming headers or sheets in `report.toml` never loses data.
@@ -171,7 +193,7 @@ Everything about the workbook is set in [`report.toml`](report.toml), which list
 | `[details.results]` | `present`, `missing` | text of each result |
 | `[details.colors]` | `present`, `missing` | fill color of each result |
 | `[style]` | `header_fill`, `header_font_color`, `header_bold`, `freeze_header`, `autofilter`, `wrap_text`, `date_format`, `item_separator` | header look, frozen header row, filters, text wrap, Excel date format, separator between items |
-| `[messages]` | `removed`, `not_applicable` | note for a repository that is gone, text for empty cells |
+| `[messages]` | `removed`, `not_applicable`, `not_found` | note for a repository that is gone, text for empty cells, note for a `--repos-file` name not in the group |
 
 Column keys: `group`, `repository`, `branch`, `commit`, `checked_at`, `status`, `missing`, `present`, `reviewed`, `fixed`, `fix_applied`, `fixed_by`, `fixed_at`, `notes` (Audit) and `group`, `repository`, `item`, `kind`, `result` (Details).
 
@@ -214,6 +236,7 @@ fixed = ["Sim", "Não"]
 | `report config: unknown key '...'` | fix the key name; see the table above |
 | Status *Error*, Notes mention authentication | check that your `gh` account can read the repository |
 | No repositories found | check `--org` and `--base-url`, and that your account can see the repositories |
+| `repos file line N: ... belongs to '...'` | that entry is from another owner; audit it in a separate run with its own `--org` |
 
 ## License
 

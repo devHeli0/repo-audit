@@ -1,0 +1,13 @@
+# Repositories to audit, one per line. Lines starting with # are ignored.
+# Use with: --repos-file repos.txt
+# Without --repos-file, every repository of --org is audited.
+#
+# Each line can be any of these forms; they must all belong to --org:
+#   api
+#   <org>/api
+#   https://<host>/<org>/api
+#   git@<host>:<org>/api.git
+
+api
+web
+worker

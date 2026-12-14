@@ -144,3 +144,4 @@ item_separator = "\n"              # between items in Missing / Present
 [messages]
 removed = "Not found in the group on the last run"   # Notes of a repository that is gone
 not_applicable = "N/A"                               # empty Branch, Commit and item cells
+not_found = "Listed in --repos-file, but not found in the group"   # Notes of an unknown name
