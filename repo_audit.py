@@ -365,11 +365,39 @@ def load_repo_names(path: Path, org: str) -> list[str]:
     return names
 
 
-def select_repositories(all_repos: list[dict], names: list[str]) -> list[dict]:
-    """Keep the listed repositories, archived ones included. Unknown names are flagged."""
-    by_name = {r["name"].lower(): r for r in all_repos}
-    selected = [by_name.get(n.lower(), {"name": n, "notFound": True}) for n in names]
-    return sorted(selected, key=lambda r: r["name"].lower())
+def lookup_repository(host: str, org: str, name: str, env: dict) -> dict | None:
+    """Details of one repository, or None if it does not exist (or is not visible)."""
+    try:
+        out = run(["gh", "repo", "view", f"{host}/{org}/{name}", "--json", "name,isArchived,isEmpty"], env)
+    except CommandError as exc:
+        if "Could not resolve to a Repository" in exc.output:
+            return None
+        raise
+    return json.loads(out)
+
+
+class Heartbeat:
+    """Print a line every few seconds while a slow step runs, so it never looks stuck."""
+
+    def __init__(self, text, every: float = 10.0):  # text: a string, or a function returning one
+        self.text, self.every = text, every
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._beat, daemon=True)
+
+    def _beat(self) -> None:
+        start = time.monotonic()
+        while not self.stop.wait(self.every):
+            with print_lock:
+                text = self.text() if callable(self.text) else self.text
+                print(f"    ... {text} ({time.monotonic() - start:.0f}s)")
+
+    def __enter__(self) -> "Heartbeat":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stop.set()
+        self.thread.join()
 
 
 def has_branch(host: str, org: str, name: str, branch: str, env: dict) -> bool:
@@ -469,9 +497,17 @@ def _audit_repository(repo: dict, ctx: dict) -> RepoResult:
     env, host, org, dest, items = ctx["env"], ctx["host"], ctx["org"], ctx["dest"], ctx["items"]
     branch = ctx["branch"]
 
-    if repo.get("notFound"):
-        trace(f"        - Not in the repository list of {org}")
-        return RepoResult(name, "error", note=ctx["not_found"])
+    if repo.get("lookup"):  # listed in --repos-file: ask for this repository only
+        trace(f"        - Look up {org}/{name}")
+        try:
+            info = lookup_repository(host, org, name, env)
+        except CommandError as exc:
+            trace("        - Lookup failed")
+            return RepoResult(name, "error", branch=branch, note=exc.output[:500])
+        if info is None:
+            trace(f"        - Not found in {org}, or not visible to your gh account")
+            return RepoResult(name, "error", note=ctx["not_found"])
+        repo, name = info, info["name"]
 
     if repo.get("isEmpty"):
         trace("        - Repository has no commits: nothing to clone")
@@ -784,6 +820,8 @@ def prepare_dest(dest: Path) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    # Show each line as soon as it is printed, also in terminals that buffer pipes (e.g. Git Bash).
+    sys.stdout.reconfigure(line_buffering=True)
     verbose = args.verbose
     _trace.log = [] if verbose else None
 
@@ -835,21 +873,25 @@ def main(argv: list[str] | None = None) -> int:
         flush()
         detail("Logged in")
 
-        step(4, f"List the repositories of {args.org}")
-        names = load_repo_names(args.repos_file, args.org) if args.repos_file else None
-        all_repos = list_repositories(args.org, env)
-        flush()
-        detail(f"{len(all_repos)} repositories in {args.org}")
-        if names:
-            repos = select_repositories(all_repos, names)
-            unknown = sum(1 for r in repos if r.get("notFound"))
-            detail(f"{len(names)} listed in {args.repos_file}" + (f", {unknown} not found" if unknown else ""))
-        elif args.include_archived:
-            repos = all_repos
+        if args.repos_file:
+            step(4, f"Read the repositories listed in {args.repos_file}")
+            names = load_repo_names(args.repos_file, args.org)
+            # No need to list the whole group: each one is looked up when it is audited.
+            repos = [{"name": n, "lookup": True} for n in names]
+            detail(f"{len(names)} repositories; each is looked up in {args.org} when audited")
         else:
-            repos = [r for r in all_repos if not r["isArchived"]]
-            if len(repos) != len(all_repos):
-                detail(f"{len(all_repos) - len(repos)} archived skipped (use --include-archived)")
+            step(4, f"List the repositories of {args.org}")
+            detail("Large groups can take a few minutes; use --repos-file to audit only some")
+            with Heartbeat(f"still listing the repositories of {args.org}"):
+                all_repos = list_repositories(args.org, env)
+            flush()
+            detail(f"{len(all_repos)} repositories in {args.org}")
+            if args.include_archived:
+                repos = all_repos
+            else:
+                repos = [r for r in all_repos if not r["isArchived"]]
+                if len(repos) != len(all_repos):
+                    detail(f"{len(all_repos) - len(repos)} archived skipped (use --include-archived)")
         if not repos:
             raise AuditError(f"no repositories found for '{args.org}' on {host}")
         dest = prepare_dest(args.dest)
@@ -862,7 +904,8 @@ def main(argv: list[str] | None = None) -> int:
     ctx = {"env": env, "host": host, "org": args.org, "dest": dest, "items": items, "branch": args.branch,
            "not_found": cfg["messages"]["not_found"]}
     results: list[RepoResult] = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+    heartbeat = Heartbeat(lambda: f"still working: {len(results)} of {len(repos)} done", every=20.0)
+    with heartbeat, concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futures = [pool.submit(audit_repository, r, ctx) for r in repos]
         for done, future in enumerate(concurrent.futures.as_completed(futures), start=1):
             res = future.result()

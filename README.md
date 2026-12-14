@@ -90,7 +90,8 @@ https://<host>/<org>/worker
 
 - One repository per line, as a name, `owner/name` or a clone URL (HTTPS or SSH). Blank lines and lines starting with `#` are ignored.
 - Every entry must belong to `--org`; an entry of another owner stops the run.
-- Names are matched case-insensitively. A name that does not exist in the group gets a row with status *Error* and a note.
+- Each listed repository is looked up on its own (`gh repo view`), so the group is never listed in full. On a group with thousands of repositories, this is much faster than auditing everything.
+- Names are matched case-insensitively. A name that does not exist in the group, or that your account cannot see, gets a row with status *Error* and a note.
 - Listed repositories are audited even if archived.
 
 ```sh
@@ -134,6 +135,8 @@ At the end the script prints a summary and writes the workbook.
 ## Watching it work
 
 Every run prints its six stages: read settings, open the workbook, check the gh login, list the repositories, audit them, write the workbook. Each repository gets one line as it finishes, with its status and how long it took.
+
+Slow stages never go quiet: while a whole group is being listed, a line every 10 seconds says it is still running, and while repositories are audited, a line every 20 seconds says how many are done. Listing a group with thousands of repositories can take minutes; use `--repos-file` when you only need some.
 
 Add `--verbose` (or `-v`) to also see, under each repository, every step it went through and every `git` and `gh` command, with its duration and exit code:
 
@@ -269,6 +272,7 @@ fixed = ["Sim", "Não"]
 | `report config: unknown key '...'` | fix the key name; see the table above |
 | Status *Error*, Notes mention authentication | check that your `gh` account can read the repository |
 | No repositories found | check `--org` and `--base-url`, and that your account can see the repositories |
+| Step 4 takes minutes | the group is large; pass `--repos-file` with the repositories you need |
 | `repos file line N: ... belongs to '...'` | that entry is from another owner; audit it in a separate run with its own `--org` |
 
 ## License
