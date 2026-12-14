@@ -77,6 +77,94 @@ gh auth login --hostname <host>    # any other GitHub host
 
 Run `python repo_audit.py --help` for the same list.
 
+## Full command examples
+
+The same run with every option, in each shell. Only `--org`, `--checklist` and `--dest` are required; drop the rest to use their defaults. Use a new `--dest` on every run.
+
+### One line (any shell)
+
+```sh
+python repo_audit.py --base-url https://github.com --org <org> --repos-file repos.txt --branch main --checklist checklist.txt --dest ./clones-1 --output audit.xlsx --report-config report.toml --include-archived --jobs 4 --verbose
+```
+
+### Bash, Git Bash, zsh (Linux, macOS, Windows)
+
+Continue a line with `\`. In Git Bash, write Windows paths with forward slashes (`C:/audit/clones-1`) or in quotes.
+
+```bash
+python repo_audit.py \
+  --base-url https://github.com \
+  --org <org> \
+  --repos-file repos.txt \
+  --branch main \
+  --checklist checklist.txt \
+  --dest "C:/audit/clones-1" \
+  --output "C:/audit/audit.xlsx" \
+  --report-config report.toml \
+  --include-archived \
+  --jobs 4 \
+  --verbose
+```
+
+### PowerShell (Windows)
+
+Continue a line with a backtick (`` ` ``), with nothing after it on the line, not even a space.
+
+```powershell
+python repo_audit.py `
+  --base-url https://github.com `
+  --org <org> `
+  --repos-file repos.txt `
+  --branch main `
+  --checklist checklist.txt `
+  --dest C:\audit\clones-1 `
+  --output C:\audit\audit.xlsx `
+  --report-config report.toml `
+  --include-archived `
+  --jobs 4 `
+  --verbose
+```
+
+### Command Prompt, cmd.exe (Windows)
+
+Continue a line with `^`, with nothing after it on the line.
+
+```bat
+python repo_audit.py ^
+  --base-url https://github.com ^
+  --org <org> ^
+  --repos-file repos.txt ^
+  --branch main ^
+  --checklist checklist.txt ^
+  --dest C:\audit\clones-1 ^
+  --output C:\audit\audit.xlsx ^
+  --report-config report.toml ^
+  --include-archived ^
+  --jobs 4 ^
+  --verbose
+```
+
+### A new `--dest` on every run
+
+`--dest` must be empty, so a timestamp in its name saves picking one by hand:
+
+```bash
+# Bash, Git Bash, zsh
+python repo_audit.py --org <org> --checklist checklist.txt --dest "clones-$(date +%Y%m%d-%H%M%S)"
+```
+
+```powershell
+# PowerShell
+python repo_audit.py --org <org> --checklist checklist.txt --dest "clones-$(Get-Date -Format yyyyMMdd-HHmmss)"
+```
+
+```bat
+:: cmd.exe
+python repo_audit.py --org <org> --checklist checklist.txt --dest clones-%RANDOM%
+```
+
+Depending on the system, Python may be called `python3` or `py` instead of `python`.
+
 ## Choosing repositories
 
 By default every repository of `--org` is audited. To audit only some, list them in a text file and pass `--repos-file`. Copy [`repos.example.txt`](repos.example.txt) to start.
