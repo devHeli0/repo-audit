@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -141,6 +142,14 @@ DEFAULT_CONFIG: dict = {
 
 HEX_COLOR = re.compile(r"^[0-9A-Fa-f]{6}$")
 print_lock = threading.Lock()
+_trace = threading.local()  # step log of the repository the current thread works on
+
+
+def trace(message: str) -> None:
+    """Record a step; printed with --verbose."""
+    log = getattr(_trace, "log", None)
+    if log is not None:
+        log.append(message)
 
 
 class AuditError(Exception):
@@ -200,7 +209,7 @@ def check_columns(name: str, columns: list[str], allowed: tuple[str, ...], requi
         raise AuditError(f"report config: '{name}' must include: {', '.join(missing)}")
 
 
-def load_report_config(path: Path | None) -> dict:
+def load_report_config(path: Path | None) -> tuple[dict, Path | None]:
     """Load report.toml on top of the built-in defaults and validate the result."""
     if path is None:
         candidate = Path(__file__).with_name("report.toml")
@@ -235,7 +244,7 @@ def load_report_config(path: Path | None) -> dict:
     names = list(cfg["sheets"].values())
     if len(set(names)) != len(names) or META_SHEET in names or any(not n.strip() for n in names):
         raise AuditError(f"report config: sheet names must be unique, non-empty and not '{META_SHEET}'")
-    return cfg
+    return cfg, path
 
 
 # --------------------------------------------------------------------------
@@ -289,11 +298,24 @@ def sparse_patterns(items: list[Item]) -> list[str]:
 # GitHub and git
 # --------------------------------------------------------------------------
 
+GIT_PREFIX = ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+
+
+def shown(cmd: list[str]) -> str:
+    """Command line as printed by --verbose, without the credential plumbing."""
+    if cmd[:len(GIT_PREFIX)] == GIT_PREFIX:
+        cmd = ["git", *cmd[len(GIT_PREFIX):]]
+    return " ".join(f'"{c}"' if " " in c else c for c in cmd)
+
+
 def run(cmd: list[str], env: dict, cwd: Path | None = None) -> str:
+    start = time.monotonic()
     proc = subprocess.run(
         cmd, cwd=cwd, env=env, capture_output=True, text=True,
         encoding="utf-8", errors="replace",
     )
+    status = "" if proc.returncode == 0 else f", exit {proc.returncode}"
+    trace(f"            $ {shown(cmd)}  [{time.monotonic() - start:.1f}s{status}]")
     if proc.returncode != 0:
         raise CommandError(cmd, (proc.stderr or proc.stdout).strip())
     return proc.stdout
@@ -301,21 +323,15 @@ def run(cmd: list[str], env: dict, cwd: Path | None = None) -> str:
 
 def git(env: dict, repo_dir: Path, *args: str) -> str:
     # gh acts as the credential helper, so lazy blob fetches work on private repos.
-    return run(
-        ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", *args],
-        env, cwd=repo_dir,
-    )
+    return run([*GIT_PREFIX, *args], env, cwd=repo_dir)
 
 
-def list_repositories(org: str, env: dict, include_archived: bool) -> list[dict]:
+def list_repositories(org: str, env: dict) -> list[dict]:
     out = run(
         ["gh", "repo", "list", org, "--limit", "5000", "--json", "name,isArchived,isEmpty"],
         env,
     )
-    repos = json.loads(out)
-    if not include_archived:
-        repos = [r for r in repos if not r["isArchived"]]
-    return sorted(repos, key=lambda r: r["name"].lower())
+    return sorted(json.loads(out), key=lambda r: r["name"].lower())
 
 
 def load_repo_names(path: Path, org: str) -> list[str]:
@@ -376,6 +392,8 @@ class RepoResult:
     present: list[Item] = field(default_factory=list)
     missing: list[Item] = field(default_factory=list)
     note: str = ""
+    log: list[str] = field(default_factory=list)
+    seconds: float = 0.0
 
 
 def glob_to_regex(pattern: str) -> re.Pattern:
@@ -433,17 +451,34 @@ def item_exists(env: dict, repo_dir: Path, item: Item) -> bool:
 
 
 def audit_repository(repo: dict, ctx: dict) -> RepoResult:
+    """Audit one repository and keep the log of its steps."""
+    _trace.log = []
+    start = time.monotonic()
+    try:
+        result = _audit_repository(repo, ctx)
+    except Exception as exc:  # keep going whatever happens to one repository
+        trace(f"        - Unexpected failure: {exc}")
+        result = RepoResult(repo["name"], "error", branch=ctx["branch"], note=str(exc)[:500])
+    result.log, _trace.log = _trace.log, None
+    result.seconds = time.monotonic() - start
+    return result
+
+
+def _audit_repository(repo: dict, ctx: dict) -> RepoResult:
     name = repo["name"]
     env, host, org, dest, items = ctx["env"], ctx["host"], ctx["org"], ctx["dest"], ctx["items"]
     branch = ctx["branch"]
 
     if repo.get("notFound"):
+        trace(f"        - Not in the repository list of {org}")
         return RepoResult(name, "error", note=ctx["not_found"])
 
     if repo.get("isEmpty"):
+        trace("        - Repository has no commits: nothing to clone")
         return RepoResult(name, "empty_branch", branch=branch)
 
     repo_dir = dest / name
+    trace(f"        - Clone branch {branch}, history and folder listings only, into {repo_dir}")
     try:
         run(
             ["gh", "repo", "clone", f"{host}/{org}/{name}", str(repo_dir), "--",
@@ -452,35 +487,47 @@ def audit_repository(repo: dict, ctx: dict) -> RepoResult:
         )
     except CommandError as exc:
         if f"Remote branch {branch} not found" in exc.output:
+            trace(f"        - Branch {branch} does not exist")
             shutil.rmtree(repo_dir, ignore_errors=True)
             return RepoResult(name, "no_branch")
+        trace(f"        - Clone failed; asking the API whether branch {branch} exists")
         try:
             if not has_branch(host, org, name, branch, env):
+                trace(f"        - Branch {branch} does not exist")
                 shutil.rmtree(repo_dir, ignore_errors=True)
                 return RepoResult(name, "no_branch")
         except CommandError:
             pass
+        trace("        - Clone failed")
         return RepoResult(name, "error", branch=branch, note=exc.output[:500])
 
     try:
         commit = git(env, repo_dir, "rev-parse", "--short=12", "HEAD").strip()
         tree = git(env, repo_dir, "rev-parse", "HEAD^{tree}").strip()
+        trace(f"        - Latest commit on {branch}: {commit}")
         if tree == EMPTY_TREE_SHA1:
+            trace("        - The commit has no files")
             return RepoResult(name, "empty_branch", branch=branch, commit=commit)
         # Checks read HEAD directly, so they do not depend on the checkout below.
         result = RepoResult(name, "ok", branch=branch, commit=commit)
         for item in items:
-            (result.present if item_exists(env, repo_dir, item) else result.missing).append(item)
-        if result.missing:
-            result.status = "pending"
+            trace(f"        - Check {item.raw} ({item.kind})")
+            found = item_exists(env, repo_dir, item)
+            (result.present if found else result.missing).append(item)
+            trace(f"          {'present' if found else 'MISSING'}")
     except CommandError as exc:
+        trace("        - git failed while checking")
         return RepoResult(name, "error", branch=branch, note=exc.output[:500])
+    if result.missing:
+        result.status = "pending"
 
+    trace("        - Check out only the checklist paths: " + " ".join(sparse_patterns(items)))
     try:
         git(env, repo_dir, "sparse-checkout", "set", "--no-cone", *sparse_patterns(items))
         git(env, repo_dir, "checkout", branch)
     except CommandError as exc:
         # e.g. a path this operating system cannot store; the check result still stands.
+        trace("        - Checkout failed; the check result stands")
         result.note = f"Checked, but the checkout failed: {exc.output[:400]}"
     return result
 
@@ -700,6 +747,8 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
                    help="audit only the repositories listed in this file (default: all of --org)")
     p.add_argument("--include-archived", action="store_true",
                    help="also audit archived repositories (repositories in --repos-file are always audited)")
+    p.add_argument("--verbose", "-v", action="store_true",
+                   help="print every step and command, per repository")
     p.add_argument("--jobs", type=int, default=4, help="repositories processed in parallel (default: 4)")
     args = p.parse_args(argv)
     if args.jobs < 1:
@@ -735,66 +784,109 @@ def prepare_dest(dest: Path) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    verbose = args.verbose
+    _trace.log = [] if verbose else None
+
+    def step(number: int, text: str) -> None:
+        print(f"\nStep {number}/6: {text}")
+
+    def detail(text: str) -> None:
+        print(f"    - {text}")
+
+    def flush() -> None:
+        """Print the commands run so far on this thread (--verbose)."""
+        if _trace.log:
+            print("\n".join(_trace.log))
+            _trace.log.clear()
+
     try:
+        step(1, "Read settings")
         for tool in ("gh", "git"):
             if shutil.which(tool) is None:
                 raise AuditError(f"'{tool}' was not found on PATH")
         check_branch_name(args.branch)
-        cfg = load_report_config(args.report_config)
+        cfg, cfg_path = load_report_config(args.report_config)
         labels = cfg["status"]["labels"]
         for key, label in labels.items():
             labels[key] = label.replace("{branch}", args.branch)
         items = load_checklist(args.checklist)
         host = host_from_url(args.base_url)
+        detail(f"Host {host}, group {args.org}, branch {args.branch}")
+        detail(f"Spreadsheet settings: {cfg_path or 'built-in defaults'}")
+        detail(f"Checklist {args.checklist}: {len(items)} items")
+        for item in items:
+            print(f"        {item.raw} ({item.kind})")
+
+        step(2, "Open the workbook")
         output = args.output.resolve()
         check_output_writable(output)
         previous = load_previous(output, cfg)
+        if output.exists():
+            detail(f"{output}: {len(previous)} rows from earlier runs; manual columns will be kept")
+        else:
+            detail(f"{output}: new file")
 
+        step(3, f"Check the gh login on {host}")
         env = dict(os.environ, GH_HOST=host, GH_PROMPT_DISABLED="1", GIT_TERMINAL_PROMPT="0")
         try:
             run(["gh", "auth", "status", "--hostname", host], env)
         except CommandError as exc:
             raise AuditError(f"gh is not logged in to {host}: run 'gh auth login --hostname {host}'") from exc
+        flush()
+        detail("Logged in")
 
+        step(4, f"List the repositories of {args.org}")
         names = load_repo_names(args.repos_file, args.org) if args.repos_file else None
-        repos = list_repositories(args.org, env, include_archived=args.include_archived or bool(names))
+        all_repos = list_repositories(args.org, env)
+        flush()
+        detail(f"{len(all_repos)} repositories in {args.org}")
         if names:
-            repos = select_repositories(repos, names)
+            repos = select_repositories(all_repos, names)
+            unknown = sum(1 for r in repos if r.get("notFound"))
+            detail(f"{len(names)} listed in {args.repos_file}" + (f", {unknown} not found" if unknown else ""))
+        elif args.include_archived:
+            repos = all_repos
+        else:
+            repos = [r for r in all_repos if not r["isArchived"]]
+            if len(repos) != len(all_repos):
+                detail(f"{len(all_repos) - len(repos)} archived skipped (use --include-archived)")
         if not repos:
             raise AuditError(f"no repositories found for '{args.org}' on {host}")
         dest = prepare_dest(args.dest)
     except (AuditError, CommandError) as exc:
+        flush()
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    print(f"Auditing branch {args.branch} of {len(repos)} repositories of {args.org} on {host} "
-          f"({len(items)} checklist items)")
+    step(5, f"Audit {len(repos)} repositories, {args.jobs} at a time, into {dest}")
     ctx = {"env": env, "host": host, "org": args.org, "dest": dest, "items": items, "branch": args.branch,
            "not_found": cfg["messages"]["not_found"]}
     results: list[RepoResult] = []
-    done = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = {pool.submit(audit_repository, r, ctx): r["name"] for r in repos}
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                res = future.result()
-            except Exception as exc:  # keep going whatever happens to one repository
-                res = RepoResult(futures[future], "error", branch=args.branch, note=str(exc)[:500])
+        futures = [pool.submit(audit_repository, r, ctx) for r in repos]
+        for done, future in enumerate(concurrent.futures.as_completed(futures), start=1):
+            res = future.result()
             results.append(res)
-            done += 1
             extra = f" ({len(res.missing)} missing)" if res.status == "pending" else ""
             with print_lock:
-                print(f"[{done}/{len(repos)}] {res.name}: {labels[res.status]}{extra}")
+                print(f"    [{done}/{len(repos)}] {res.name}: {labels[res.status]}{extra}  [{res.seconds:.1f}s]")
+                if verbose:
+                    print("\n".join(res.log) + "\n")
 
+    step(6, "Write the workbook")
     results.sort(key=lambda r: r.name.lower())
     checked_at = dt.datetime.now().replace(microsecond=0)
     audit_rows, detail_rows = build_rows(results, previous, args.org, checked_at, cfg,
                                          full_group=args.repos_file is None)
+    existed = output.exists()
     try:
         write_workbook(output, audit_rows, detail_rows, cfg)
     except AuditError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    detail(f"{len(audit_rows)} rows in {cfg['sheets']['audit']}, {len(detail_rows)} in {cfg['sheets']['details']}")
+    if existed:
+        detail(f"Previous version saved as {output.name}.bak")
 
     counts = {k: sum(r.status == k for r in results) for k in STATUS_KEYS}
     summary = ", ".join(f"{labels[k]}: {v}" for k, v in counts.items() if v)

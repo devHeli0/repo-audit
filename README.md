@@ -73,6 +73,7 @@ gh auth login --hostname <host>    # any other GitHub host
 | `--repos-file` | no | all of `--org` | Audit only the repositories listed in this file. See [Choosing repositories](#choosing-repositories). |
 | `--include-archived` | no | off | Also audit archived repositories. Repositories in `--repos-file` are always audited. |
 | `--jobs` | no | `4` | Repositories processed in parallel. |
+| `--verbose`, `-v` | no | off | Print every step and git/gh command, per repository. See [Watching it work](#watching-it-work). |
 
 Run `python repo_audit.py --help` for the same list.
 
@@ -129,6 +130,38 @@ For each repository of `--org` (or of `--repos-file`; archived ones skipped unle
 6. **Status**: *OK* when every item is present, *Pending* when any is missing, *Error* when cloning or git fails (the message goes to **Notes**). One failing repository never stops the run.
 
 At the end the script prints a summary and writes the workbook.
+
+## Watching it work
+
+Every run prints its six stages: read settings, open the workbook, check the gh login, list the repositories, audit them, write the workbook. Each repository gets one line as it finishes, with its status and how long it took.
+
+Add `--verbose` (or `-v`) to also see, under each repository, every step it went through and every `git` and `gh` command, with its duration and exit code:
+
+```text
+Step 5/6: Audit 2 repositories, 2 at a time, into /path/to/empty/dir
+    [1/2] web: Repo has no main branch  [3.3s]
+        - Clone branch main, history and folder listings only, into /path/to/empty/dir/web
+            $ gh repo clone <host>/<org>/web /path/to/empty/dir/web -- --filter=blob:none --no-checkout --branch main  [3.3s, exit 1]
+        - Branch main does not exist
+
+    [2/2] api: Pending (1 missing)  [4.1s]
+        - Clone branch main, history and folder listings only, into /path/to/empty/dir/api
+            $ gh repo clone <host>/<org>/api /path/to/empty/dir/api -- --filter=blob:none --no-checkout --branch main  [3.3s]
+            $ git rev-parse --short=12 HEAD  [0.0s]
+            $ git rev-parse HEAD^{tree}  [0.0s]
+        - Latest commit on main: 15109309a22d
+        - Check README.md (file)
+            $ git ls-tree HEAD -- README.md  [0.0s]
+          present
+        - Check LICENSE (file)
+            $ git ls-tree HEAD -- LICENSE  [0.0s]
+          MISSING
+        - Check out only the checklist paths: /README.md /LICENSE
+            $ git sparse-checkout set --no-cone /README.md /LICENSE  [0.1s]
+            $ git checkout main  [0.6s]
+```
+
+Repositories are processed in parallel, but each one's steps are printed together when it finishes, so blocks never mix. Add `--jobs 1` to see them in list order. To keep a copy, redirect the output: `python repo_audit.py ... --verbose > audit.log`.
 
 Exit codes: `0` all repositories processed, `1` at least one repository has status *Error*, `2` the run could not start or the workbook could not be written.
 
